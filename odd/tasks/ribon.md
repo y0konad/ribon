@@ -335,3 +335,81 @@ Checked that the animation did not pay for it: the drum still paints every frame
 compositor offers (310 paints in a 1.5 s animation, about 200 a second, which is the
 144 Hz and 60 Hz the two monitors run at), at roughly 0.7 ms a frame against the 6.9 ms
 budget a 144 Hz panel allows. 70 tests still pass, still no warnings.
+
+L10 (agent, 2026-12-06) — Yambar is off, and a real defect nearly left the session bare:
+
+- `~/.local/bin/ribon` is where the binary lives and `~/.config/niri/config.kdl` spawns
+  it at startup. `~/.config/yambar/` was never touched; the original config.kdl is kept
+  at `~/.config/niri/config.kdl.yambar-backup`.
+- **The defect**: `spawn-at-startup "ribon"` does not work. Reading niri's own
+  `/proc/<pid>/environ` shows a PATH of
+  `~/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:...` - no `~/.local/bin`, so a
+  bare name does not resolve and the bar would have silently never started, leaving a
+  session with no bar at all. The line names the absolute path now.
+- Verified rather than assumed. `niri validate` leaves the config valid, and a child niri
+  had already spawned (`swaybg`) shows exactly what `spawn-at-startup` hands over:
+  `WAYLAND_DISPLAY=wayland-1`, `NIRI_SOCKET=/run/user/1000/niri.wayland-1.950.sock`,
+  `XDG_RUNTIME_DIR`. Launching the binary with *that* environment - same variables, no
+  PATH help - draws the bar, workspaces and all. A missing `NIRI_SOCKET` degrades to a
+  bar without workspaces, retrying every 2 s, rather than a bar that fails to start.
+
+L11 (agent, 2026-12-06) — the numbers, and a correction to the previous entry:
+
+Every bar measured the same way: 10 s of warm-up, then a window, summing the process and
+every descendant. Music was playing throughout (`chromium.instance1275` - so L8's claim
+of "nothing playing" was wrong; these are the realistic figures, and 30 s is the protocol
+the brief itself specifies):
+
+| bar | PSS | CPU | processes |
+|---|---|---|---|
+| **Ribon** (30 s, three samples) | 9.1 / 9.2 / 9.1 MB | 0.000 % each | **1** |
+| **Ribon** (240 s) | 9.2 MB | 0.012 % | **1** |
+| dbar (two samples) | 8.8 / 9.1 MB | 0.267 / 0.200 % | 1 |
+| Yambar + its 7 scripts | 24.1 / 24.2 MB | 0.399 % | 8 |
+| Waybar | 32.3 / 32.3 MB | 0.467 / 0.533 % | 1 |
+
+dbar is the only bar within 0.4 MB of Ribon and costs 15x the idle CPU. Yambar costs
+2.6x the memory, 30x the CPU and eight processes. Waybar costs 3.5x the memory and 40x
+the CPU. (Yambar's 0.399 % is far below the 7.33 % the brief recorded for the same setup;
+the difference is in how it was measured, not in the scripts, and it is recorded here
+rather than smoothed over.)
+
+What the CPU difference actually is, beyond the number: those bars run programs on a
+timer. `status.sh` runs `nmcli`, `grep`, `wpctl`, `makoctl`, `grep -c`, `date`, `tr` and
+`date` again every three seconds, and `music.py` runs four or five `playerctl` and
+`niri` commands every second while something plays. That is about 7.7 processes a second,
+600,000 a day, each one a fork, an exec and - for nmcli, wpctl and makoctl - a fresh
+D-Bus or PipeWire connection. Ribon starts none, ever, and its readings arrive when the
+service says they changed rather than up to three seconds later.
+
+L12 (agent, 2026-12-06) — the two numbers that were still wrong, and what fixed them:
+
+The 240 s window read **10.1 MB**, over the 10 MB target, where the 30 s window read 9.2.
+Reading `/proc/<pid>/smaps` by mapping showed why the binary is big and why the CJK
+collection is not: binary 3.5 MB, Terminess 2.2 MB, Noto CJK 0.4 MB, heap 1.3 MB, shm
+0.5 MB. `opt-level = "s"` took the binary from 4.76 MB to 4.00 MB on disk.
+
+The remaining megabyte was the shaped-string cache, and it was measured rather than
+guessed: over five minutes a quiet bar went from 60 to 63 cached strings and its heap
+from 1288 KB to 1312 KB, so **a shaped string costs about 8 KB**. The drum is what makes
+that matter - one song change shapes about 45 strings it never asks for twice, which push
+the strings it *does* ask for again out of the cache. `SHAPED_KEPT` is 128 now, half of
+what it was; the 240 s window reads **9.2 MB and 0.012 %** against the 10.1 MB and
+0.133 % before. `opt-level = "z"` was measured too and rejected: it saves 250 KB and
+would have cost rendering speed for less than the cache bound returns.
+
+The caching change did not cost the animation: the drum still paints every frame the
+compositor offers (310 in a 1.5 s animation, about 200 a second, the 144 Hz and 60 Hz of
+the two panels), at roughly 0.7 ms a frame against the 6.9 ms a 144 Hz panel allows.
+
+L13 (agent, 2026-12-06) — final verification, on both screens, with Yambar gone:
+
+| zone | HDMI-A-1 | eDP-1 |
+|---|---|---|
+| left island + workspaces | 1208 ink pixels, **0 differing** | 1208 ink pixels, **0 differing** |
+| right island | 1671 ink, 46 differing | 1671 ink, 46 differing |
+
+The 46 are the live clock's digits, on both screens. Every other drawn pixel of the bar
+is byte-identical to `reference/bar-hdmi-top.png`, and the islands sit at rows 8..31,
+exactly where the reference capture has them. 70 tests pass, no warnings, no clippy
+(this toolchain does not carry it).
