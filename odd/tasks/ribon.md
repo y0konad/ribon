@@ -259,3 +259,34 @@ Performance, 30 s after 10 s of warm-up, with the music playing:
 | Yambar + scripts | 25.2 MB | 7.33 % | 9 |
 
 Unit tests: 64, all passing.
+
+L7 (agent, 2026-12-06) — the closing audit, and what it found before it passed:
+
+1. `Cargo.toml` declared `readme = "README.md"` and the file did not exist, so the crate
+   could not be packaged. `README.md` is written now: what the bar reads and how, the
+   measurements, how to build and run, how to configure, and how the music behaves.
+2. Eight build warnings, all dead code: an unused colour constant, a premultiplier
+   tiny-skia already does, a `Frame::is_empty` nothing called, and the parts of the
+   vendored D-Bus client Ribon does not use. The first three are deleted. The vendored
+   client is kept whole, so that it can be re-vendored and diffed against upstream, and
+   that is now said at the top of the file. The release build is warning-free.
+3. `src/layout.rs` had no tests at all, so nothing pinned the things S4, S6 and S7
+   actually say. Seven tests now cover the centre island's playing and paused colours,
+   the island disappearing when no player is running, the 60-character cut that ends in
+   an ellipsis, the drum overriding the title, and what the link and volume modules spell
+   out - `LINK`/`DOWN` and `100%`/`MUTE`. 70 tests pass.
+4. CJK had never been checked on screen, and S3 says it must never come out as squares.
+   Verified live with a temporary config whose host island reads
+   `日本語 한국어 中文 にほんご`: Japanese, Korean and Chinese all draw as themselves, with
+   no tofu, and the island resizes around them.
+5. The tray module had never been exercised. Enabled with a temporary config it draws
+   `TRAY 0`, which is what a machine with no `StatusNotifierWatcher` should show, so the
+   whole path from source to pixels is exercised. It stays out of the default theme.
+6. Re-measured after all of the above, 30 s after 10 s of warm-up: **8.4 MB PSS, 0.033 %
+   CPU, 1 process, 0 children.** No regression.
+7. Re-compared against `reference/bar-hdmi-top.png`: island geometry `(6,154,149)` and
+   `(3004,3433,430)` identical, left island and workspaces **0 differing ink pixels**,
+   and the right island's only 67 differing pixels are the live clock's own digits.
+
+`cargo clippy` is not installed in this toolchain, so it was not run; that is the one
+check the brief's spirit would have wanted and this machine cannot provide.
