@@ -413,3 +413,21 @@ The 46 are the live clock's digits, on both screens. Every other drawn pixel of 
 is byte-identical to `reference/bar-hdmi-top.png`, and the islands sit at rows 8..31,
 exactly where the reference capture has them. 70 tests pass, no warnings, no clippy
 (this toolchain does not carry it).
+
+L14 (agent, 2026-12-06) — the closing audit drove every module live, not just the ones
+that happened to change on their own. The gap was the volume source: it had only ever
+been checked by reading, never by changing something and watching the bar follow.
+
+| what was driven | how | result |
+|---|---|---|
+| clock | two captures in the same minute, then one after the minute turned | 0 differing pixels inside the minute, 12 across it - it updates itself and never in between |
+| volume, the wrong sink | moved a sink that is not the default (`65`, 0.85 -> 0.86, restored) | **0 differing pixels**, which is right: the bar follows only the default |
+| volume, the default sink | 1.00 -> 0.99 -> 1.00, with `wpctl` checked at each step | **126 differing pixels** on the way down, **0** after restoring - it followed and it came back |
+| notifications | `notify-send`, then `makoctl dismiss -a` (L5) | `MSG` 0 -> 1 -> 0 |
+| link state | compared against `/sys/class/net`: `wlo1` is `up` | the bar says `LINK`, which is what is true |
+| workspaces | compared against `niri msg -j workspaces` | pixel-identical to the reference, which shows the same state |
+| music and the drum | a restart while a track was playing | 310 frames painted, letters settling left to right |
+
+Both sinks were left at the values they started with (`1.00` and `0.85`), checked with
+`wpctl` afterwards rather than assumed. The volume test is the only one that touched
+anything audible, and by one percent for about a second.
