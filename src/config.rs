@@ -344,11 +344,13 @@ mod tests {
         assert_eq!(config.bar.font, "Terminess Nerd Font Mono");
         assert_eq!(config.bar.font_size, 14.0);
         assert_eq!(config.bar.tracking, 0.0);
-        assert_eq!(config.theme.text, Color::rgba(0xd8, 0xd8, 0xd0, 255));
-        assert_eq!(config.theme.strong, Color::rgba(0xf0, 0xf0, 0xe8, 255));
-        assert_eq!(config.theme.label, Color::rgba(0x6a, 0x6a, 0x64, 255));
-        assert_eq!(config.theme.island_fill, Color::rgba(0, 0, 0, 0xcc));
-        assert_eq!(config.theme.island_border, Color::rgba(0x8a, 0x8a, 0x84, 255));
+        // The theme's colours are the design's own strings, read back through the parser
+        // every other colour in the bar goes through.
+        assert_eq!(config.theme.text, Color::parse("#d8d8d0").unwrap());
+        assert_eq!(config.theme.strong, Color::parse("#f0f0e8").unwrap());
+        assert_eq!(config.theme.label, Color::parse("#6a6a64").unwrap());
+        assert_eq!(config.theme.island_fill, Color::parse("#000000cc").unwrap());
+        assert_eq!(config.theme.island_border, Color::parse("#8a8a84").unwrap());
         assert!(config.background.is_transparent());
     }
 

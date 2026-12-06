@@ -34,13 +34,6 @@ pub struct Frame {
     pub items: Vec<Item>,
 }
 
-impl Frame {
-    /// Whether anything is drawn at all (an empty frame needs no repaint).
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.background.is_transparent()
-    }
-}
-
 /// Paint `frame` into a `wl_shm` buffer of premultiplied R, G, B, A bytes.
 pub fn paint(
     canvas: &mut [u8],

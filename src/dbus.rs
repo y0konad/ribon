@@ -11,6 +11,11 @@
 //! uses on a local socket, and writing anything but strings. Reading has to be general,
 //! because a property is a variant and the bus decides what is in it; writing does not,
 //! because every call the bar makes takes a string or nothing at all.
+//!
+//! Kept whole, rather than trimmed to the calls Ribon happens to make today: it is there
+//! to be re-vendored and diffed against upstream, and the parts nothing calls are dropped
+//! by the linker anyway.
+#![allow(dead_code)]
 
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsRawFd, RawFd};

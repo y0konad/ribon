@@ -341,3 +341,136 @@ fn module_segments(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::model::{Music, Volume};
+
+    /// A model with nothing in it, which each test fills in with what it is about.
+    fn quiet() -> Model {
+        Model {
+            user: "y0konad".into(),
+            host: "y0koarch".into(),
+            workspaces: Vec::new(),
+            music: None,
+            net_up: None,
+            volume: None,
+            notifications: None,
+            tray: None,
+            now: 0,
+        }
+    }
+
+    fn theme() -> crate::config::ThemeColors {
+        Config::parse(crate::config::DEFAULT_TOML).unwrap().theme
+    }
+
+    fn music_seg(music: Option<Music>) -> Vec<Seg> {
+        let mut model = quiet();
+        model.music = music;
+        let cfg = Config::parse(crate::config::DEFAULT_TOML).unwrap();
+        let module = cfg
+            .groups
+            .iter()
+            .flat_map(|g| &g.modules)
+            .find(|m| m.kind == ModuleKind::Music)
+            .expect("the default theme shows what is playing");
+        module_segments(module, &model, &theme(), None)
+    }
+
+    #[test]
+    fn what_is_playing_is_drawn_in_the_strong_colour() {
+        let segs = music_seg(Some(Music {
+            title: "A - B".into(),
+            playing: true,
+        }));
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "A - B");
+        assert_eq!(segs[0].color, theme().strong);
+    }
+
+    #[test]
+    fn a_paused_track_is_drawn_in_the_label_colour() {
+        // The reference gives the paused string `foreground: 6a6a64ff`, the same grey its
+        // labels use, which is what makes a paused bar look quiet rather than bright.
+        let segs = music_seg(Some(Music {
+            title: "A - B".into(),
+            playing: false,
+        }));
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].color, theme().label);
+    }
+
+    #[test]
+    fn no_player_means_no_island_at_all() {
+        assert!(music_seg(None).is_empty());
+    }
+
+    #[test]
+    fn a_long_title_is_cut_to_the_configured_length_with_an_ellipsis() {
+        let long = "x".repeat(200);
+        let segs = music_seg(Some(Music {
+            title: long.clone(),
+            playing: true,
+        }));
+        assert_eq!(segs[0].text.chars().count(), 60);
+        assert!(segs[0].text.ends_with('…'));
+    }
+
+    #[test]
+    fn the_drum_overrides_the_title_while_it_turns() {
+        let mut model = quiet();
+        model.music = Some(Music {
+            title: "settled".into(),
+            playing: true,
+        });
+        let cfg = Config::parse(crate::config::DEFAULT_TOML).unwrap();
+        let module = cfg
+            .groups
+            .iter()
+            .flat_map(|g| &g.modules)
+            .find(|m| m.kind == ModuleKind::Music)
+            .unwrap();
+        let segs = module_segments(module, &model, &theme(), Some("spinning"));
+        assert_eq!(segs[0].text, "spinning");
+    }
+
+    #[test]
+    fn the_volume_module_says_mute_or_a_percentage() {
+        let cfg = Config::parse(crate::config::DEFAULT_TOML).unwrap();
+        let module = cfg
+            .groups
+            .iter()
+            .flat_map(|g| &g.modules)
+            .find(|m| m.kind == ModuleKind::Volume)
+            .unwrap();
+        let texts = |volume: Option<Volume>| {
+            let mut model = quiet();
+            model.volume = volume;
+            let segs = module_segments(module, &model, &theme(), None);
+            segs.into_iter().map(|s| s.text).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(Some(Volume { percent: 100, muted: false })), ["VOL", "100%"]);
+        assert_eq!(texts(Some(Volume { percent: 72, muted: true })), ["VOL", "MUTE"]);
+    }
+
+    #[test]
+    fn the_link_module_says_link_or_down() {
+        let cfg = Config::parse(crate::config::DEFAULT_TOML).unwrap();
+        let module = cfg
+            .groups
+            .iter()
+            .flat_map(|g| &g.modules)
+            .find(|m| m.kind == ModuleKind::Net)
+            .unwrap();
+        let text = |up: Option<bool>| {
+            let mut model = quiet();
+            model.net_up = up;
+            module_segments(module, &model, &theme(), None)[1].text.clone()
+        };
+        assert_eq!(text(Some(true)), "LINK");
+        assert_eq!(text(Some(false)), "DOWN");
+    }
+}
