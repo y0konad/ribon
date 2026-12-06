@@ -339,8 +339,9 @@ budget a 144 Hz panel allows. 70 tests still pass, still no warnings.
 L10 (agent, 2026-12-06) — Yambar is off, and a real defect nearly left the session bare:
 
 - `~/.local/bin/ribon` is where the binary lives and `~/.config/niri/config.kdl` spawns
-  it at startup. `~/.config/yambar/` was never touched; the original config.kdl is kept
-  at `~/.config/niri/config.kdl.yambar-backup`.
+  it at startup. `~/.config/yambar/` was never touched; the original config.kdl was kept
+  at `~/.config/niri/config.kdl.yambar-backup` (superseded - see L17: it was deleted on
+  request once Yambar and the other bars were gone, leaving one copy of the Ribon config).
 - **The defect**: `spawn-at-startup "ribon"` does not work. Reading niri's own
   `/proc/<pid>/environ` shows a PATH of
   `~/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin:...` - no `~/.local/bin`, so a
@@ -497,3 +498,26 @@ island and workspaces on both monitors.
 - `pkill -f 'target/release/ribon'` kills the shell that runs it, because the pattern is in
   that shell's own command line; it left the test instance alive and produced two bars. Kill
   by PID taken from `/proc/<pid>/cmdline`.
+
+L17 (agent, 2026-12-06) — "borra los backups de los otros, solo mantene una copia de
+ribon". The four pre-Ribon niri config backups in `~/.config/niri/` are gone and one
+copy of the Ribon config stands in their place.
+
+Deleted: `config.kdl.bak` (12-04 05:30), `config.kdl.bak-20261205-062258` (12-05 06:22),
+`config.kdl.bak-yambar` (12-05 04:41) and `config.kdl.yambar-backup` (12-06 07:50, the
+one L10 pointed at). Each was checked to be "of the others" before deleting, not assumed:
+grepping all four for the Ribon spawn line returns 0, while two carry the Yambar spawn
+and the other two mention waybar in comments. None of them was a Ribon config.
+
+Left: `~/.config/niri/config.kdl.ribon-backup`, written from the live `config.kdl` and
+byte-identical to it (`cmp` clean, 27653 bytes). That is the one copy.
+
+Not touched: `~/.config/phantty/config.bak*`, which are the terminal's configs, not a
+bar's. Getting Yambar back is unaffected by this - its config is in `reference/yambar/`
+(in git) and the package is one `pacman -S yambar` away; what is gone is the ready-made
+spawn line, which the comment in `config.kdl` no longer claims exists.
+
+Verified after: `niri validate` passes, the live bar still runs with two layer surfaces
+and zero children, the Ribon spawn line is still there, and no `bak`/`yambar`/`waybar`
+file remains in `~/.config/niri`. L10's pointer was marked superseded rather than
+rewritten, so the log keeps both the old fact and its replacement.
