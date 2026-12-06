@@ -459,3 +459,41 @@ font; it was then killed, leaving the session's one. `niri validate` still passe
 left island and workspaces are still 0 pixels different from the reference, and no
 `waybar`/`yambar`/`dbar` process or binary remains. Kept on purpose: `mako` (Ribon reads
 `MSG` from it), `swaybg`, PipeWire and Helium.
+
+L16 (agent, 2026-12-06) — the closing audit re-ran the removal with a systematic sweep
+instead of a fixed name list, and the first pass had missed things.
+
+**What the first pass missed.** `yambar-debug 1.11.0-1` was still installed: 105 files of
+detached debug symbols, `/usr/lib/debug/usr/bin/yambar.debug` among them, installed in the
+*same* pacman transaction as yambar (both at 12-05 04:39:34). It survived because the first
+check was `pacman -Qq | grep -xE 'waybar|yambar'` - `-x` demands the whole line, so a split
+package named `yambar-debug` never matched. Then the yambar install's own chain was still
+sitting there as orphans: `meson`, `scdoc` and `tllist` (all three 12-05 04:38:46, forty-
+eight seconds before yambar), and after `meson` went, `ninja` and `python-tqdm` with it.
+All six were removed (`yambar-debug` first, then the build chain), leaving the orphan list
+at exactly `cef` and `dkms` - the user's own, from removing `vesktop-bin` and
+`nvidia-open-dkms` on 12-04, and not touched.
+
+**The sweep that now passes.** Installed package names, installed package *descriptions*
+(`status bar`, `desktop bar`), every panel/dock name (ags, eww, nwg-panel/bar/dock, polybar,
+tint2, sfwbar, xfce4-panel, lxpanel, mate-panel, gnome-panel, plasma-desktop), `flatpak`
+(not installed), `~/.config/autostart` and `/etc/xdg/autostart`, systemd user units,
+`/usr/lib/debug/usr/bin/`, and an `-iname '*yambar*'` over the whole filesystem. Clean. The
+only survivors that a name grep flags are `swaybg` (wallpaper), `swaylock` (locker), `zbar`
+(a barcode library), `libarchive` and `panelctl` (from `libavc1394`, FireWire): none is a bar.
+
+**No regression from the removals.** `cargo clean` then `cargo build --release` from zero:
+46.56 s, **0 warnings**, and the result is **byte-identical** to the installed binary
+(`md5 fa943600777c6c7b70a040bdbe1c86e2`), so the binary verified in pixels *is* this one.
+That build compiles `wayland-protocols-wlr/misc/experimental` - Cargo crates, not the
+`wayland-protocols` pacman package that was removed, which is why removing it was safe. 70
+tests pass. The freshly built binary was started and drew its four layer-shell surfaces with
+0 errors before being killed, and the live bar still shows **0 differing pixels** on the left
+island and workspaces on both monitors.
+
+**Two lessons, both from my own harness:**
+- `grep -x` on package names misses split packages (`yambar` vs `yambar-debug`). Grep a
+  pattern, and sweep *descriptions* too, not just names.
+- `pkill -f 'target/release/ribon'` kills the shell that runs it, because the pattern is in
+  that shell's own command line; it left the test instance alive and produced two bars. Kill
+  by PID taken from `/proc/<pid>/cmdline`.
