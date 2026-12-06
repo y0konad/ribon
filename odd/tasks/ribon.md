@@ -431,3 +431,31 @@ been checked by reading, never by changing something and watching the bar follow
 Both sinks were left at the values they started with (`1.00` and `0.85`), checked with
 `wpctl` afterwards rather than assumed. The volume test is the only one that touched
 anything audible, and by one percent for about a second.
+
+L15 (agent, 2026-12-06) — "leave only Ribon": the other bars are gone, and nothing was
+lost in removing them.
+
+Removed: the `waybar` and `yambar` packages (with the eleven packages my own `waybar`
+install had pulled in at 05:47 - gtkmm3, gtk-layer-shell, gpsd, pps-tools, libmpdclient,
+pangomm, cairomm, atkmm, glibmm, libsigc++, plus wayland-protocols), `~/.config/yambar/`,
+and the `dbar` clone in `~/Projects/` (531 MB, of which 526 MB was `target/`).
+
+Each removal was checked to be lossless *before* it happened, not after:
+- `~/.config/yambar/` (4 files) is byte-identical to `reference/yambar/` (md5 compared
+  file by file), and that copy is in git.
+- `~/Projects/dbar` was a clean clone: `git status` empty, zero commits ahead of
+  `origin` (`https://github.com/dborovcanin/dbar.git`), reachable at the time, and the
+  only untracked files were the build. One `git clone` brings it back.
+- Everything pacman removed is an official package, reinstallable with one command.
+
+The 40 lines of pacman log were read to be sure of what that transaction did. The
+earlier "removed" lines naming `nvidia-open-dkms`, `vesktop-bin` and `chafa` belonged to
+older transactions of the user's own; the driver is loaded and niri is fine, untouched.
+
+Verified after: `ldd ~/.local/bin/ribon` contains none of the removed libraries (a
+running process proves nothing - it already had the `.so`s mapped), so a **fresh instance
+was started after the removal** and drew its two layer-shell surfaces with the right
+font; it was then killed, leaving the session's one. `niri validate` still passes, the
+left island and workspaces are still 0 pixels different from the reference, and no
+`waybar`/`yambar`/`dbar` process or binary remains. Kept on purpose: `mako` (Ribon reads
+`MSG` from it), `swaybg`, PipeWire and Helium.
