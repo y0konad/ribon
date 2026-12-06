@@ -290,3 +290,48 @@ L7 (agent, 2026-12-06) — the closing audit, and what it found before it passed
 
 `cargo clippy` is not installed in this toolchain, so it was not run; that is the one
 check the brief's spirit would have wanted and this machine cannot provide.
+
+L8 (agent, 2026-12-06) — Yambar is off and Ribon is the session's bar:
+
+- `~/.config/niri/config.kdl` spawns `ribon` at startup now, and `~/.local/bin/ribon`
+  is where the binary lives. The Yambar line is in the file's history/the backup, and
+  `~/.config/yambar/` is untouched, so going back is one line.
+- With the other bar's exclusive zone gone, Ribon's islands moved to **rows 8..31** -
+  the rows the reference capture shows - so the comparison is finally on *every* pixel
+  rather than on the drawn ink. Whole bar, 82,560 pixels: **0 differ across the left
+  island and the workspaces**, and the only differences anywhere are the live clock and
+  the centre island the reference capture has no player for. `magick compare -metric AE`
+  reports `0` for both of those zones.
+- Measured the three bars this machine has, the same way Ribon is measured - 10 s of
+  warm-up and 30 s of sampling, summing the process and every descendant:
+
+  | bar | PSS | CPU at rest | processes |
+  |---|---|---|---|
+  | **Ribon** | **9.2 MB** | **0.000 %** | **1** |
+  | dbar | 8.5 MB | 0.267 % | 1 |
+  | Yambar + its 7 scripts | 24.2 MB | 0.332 % | 8 |
+  | Waybar | 32.3 MB | 0.367 % | 1 |
+
+  dbar is 0.7 MB lighter and the only bar in the same league; Ribon spends no measurable
+  CPU at all, where dbar spends 0.267 %. Yambar and Waybar cost 2.6x and 3.5x the memory,
+  and 0.33 % and 0.37 % of a core to do nothing. Yambar's figure is its *best* case: with
+  music playing its script polls `playerctl` and `niri` continuously, which is where the
+  brief's 7.33 % baseline came from.
+
+L9 (agent, 2026-12-06) — a real defect the numbers in L8 exposed, and its fix:
+
+Re-measuring by hand while the bar had been up for a minute gave **10.13 MB**, over the
+10 MB S2/S12 target. Reading `/proc/<pid>/smaps` by mapping said why: the binary was
+3.6 MB of PSS - the single largest item, ahead of the 2.2 MB Terminess is mapped as - and
+the heap was another 2.0 MB.
+
+Fixed by building for size: `opt-level = "s"` in the release profile takes the binary from
+4.76 MB to 4.00 MB on disk and its PSS from 3.6 MB to 3.3 MB, and the same manual reading
+drops from 10.13 MB to **9.04 MB**. `SHAPED_KEPT` also came down from 1024 to 256, which
+does not move the measured number - the cache never filled that far - but it is the
+ceiling a long session with many track changes has to stay under.
+
+Checked that the animation did not pay for it: the drum still paints every frame the
+compositor offers (310 paints in a 1.5 s animation, about 200 a second, which is the
+144 Hz and 60 Hz the two monitors run at), at roughly 0.7 ms a frame against the 6.9 ms
+budget a 144 Hz panel allows. 70 tests still pass, still no warnings.

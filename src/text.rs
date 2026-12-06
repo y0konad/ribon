@@ -14,7 +14,7 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use crate::color::Color;
 
 /// How many shaped strings are kept before the cache is dropped whole.
-const SHAPED_KEPT: usize = 1024;
+const SHAPED_KEPT: usize = 256;
 /// How many rasterised glyphs cosmic-text may hold before its unbounded cache is reset.
 const GLYPHS_KEPT: usize = 2048;
 

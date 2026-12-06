@@ -27,6 +27,10 @@ toml = "1"
 wayland-client = "0.31"
 
 [profile.release]
+# Sized for the machine it runs on: the bar idles at 0.00 % CPU and paints in
+# milliseconds, so trading a little speed for a smaller resident image is the right
+# way round here - the target is 10 MB of PSS and the code is most of it.
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
