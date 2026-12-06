@@ -1,0 +1,80 @@
+# Ribon default theme.
+#
+# This is the exact look of y0konad's Yambar bar: three black islands with a thin
+# grey border, uppercase text, transparent background, at the top of every monitor.
+# It is also the built-in default the binary carries, so deleting
+# ~/.config/ribon/config.toml falls back to this same design.
+#
+# Copy it to ~/.config/ribon/config.toml to edit; Ribon reloads on save.
+
+[bar]
+height = 24          # bar height in px
+top_margin = 8       # gap from the top edge
+side_margin = 6      # left/right margin
+gap = 16             # space between islands (yambar's `spacing: 8` renders as 16:
+                     # a yambar list applies its spacing on both sides of every item)
+font = "Terminess Nerd Font Mono"
+font_size = 14
+fallback = ["Noto Sans CJK JP"]
+fallback_size = 13
+tracking = 0.0         # extra px between letters. The current bar adds none; set 1.0
+                       # for the Retro look (elifouts/Dotfiles).
+background = "#00000000"   # transparent bar
+# outputs = ["eDP-1", "HDMI-A-1"]   # unset = every monitor
+
+[theme]
+text = "#d8d8d0"           # ordinary text
+strong = "#f0f0e8"         # values and titles
+label = "#6a6a64"          # labels, and the paused title
+island_fill = "#000000cc"  # #000000 at 80%
+island_border = "#8a8a84"
+ws_active_bg = "#f0f0e8"
+ws_active_fg = "#000000"
+ws_occupied = "#9a9a94"
+ws_empty = "#4a4a46"
+
+[drum]
+frame_ms = 35        # one frame of the revolver effect
+start_frame = 5      # the frame the first letter stops on
+step = 1             # extra frames per letter after that
+max_chars = 40       # only the first N letters spin
+
+# Left: the host island, then the workspaces of the focused monitor (no island).
+[[group]]
+position = "left"
+island = true
+modules = [
+  { type = "host", format = ">  {user}@{host}", uppercase = true },
+]
+
+[[group]]
+position = "left"
+island = false
+spacing = 0
+modules = [
+  { type = "workspaces", count = 5, pad = 5, gap = 0 },
+]
+
+# Center: what is playing (the island disappears when nothing is).
+# padding 10, not the 8 the other islands use: the reference gives its music string
+# `margin: 10` while the host and the right-hand list use 8.
+[[group]]
+position = "center"
+island = true
+padding = 10
+modules = [
+  { type = "music", max = 60 },
+]
+
+# Right: one island with everything that reads a value.
+[[group]]
+position = "right"
+island = true
+spacing = 28
+modules = [
+  { type = "net", label = "NET" },
+  { type = "volume", label = "VOL" },
+  { type = "notifications", label = "MSG" },
+  { type = "clock", format = "%a %d %b %y" },
+  { type = "clock", format = "%-I:%M %p" },
+]

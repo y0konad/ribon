@@ -1,0 +1,226 @@
+# Ribon — Wayland status bar for niri, in Rust
+
+Feature: build Ribon, a fast/light/fully-customisable niri status bar whose default
+theme reproduces y0konad's current Yambar bar exactly. Large task: ODD tracking,
+work-unit commits on branch `feat/ribon`, native verification per milestone.
+
+Route: inline (parent) for architecture, skeleton, layout, config, niri, animation;
+bounded writer for the PipeWire audio collector; independent verify for the
+perf/IPC-claim milestones.
+
+## Specs
+
+S1 — Geometry. Height **24 px**, **8 px** gap from the top edge, side margins **6 px**,
+**8 px** between islands. Bar background transparent.
+
+S2 — Island. Fill `#000000` at 80 % (`#000000cc`), border **1 px `#8a8a84`**, square
+corners (radius 0), inner margin 8 px.
+
+S3 — Typography. **Terminess Nerd Font Mono**, 14 px, **+1 px letter tracking**.
+Fallback **Noto Sans CJK JP** at 13 px for Japanese/Korean/Chinese; "Nunca deben salir
+cuadrados".
+
+S4 — Colours. Text `#d8d8d0`; values/titles `#f0f0e8`; labels and paused `#6a6a64`.
+Workspaces: active = background `#f0f0e8` with text `#000000`; existing `#9a9a94`;
+empty `#4a4a46`.
+
+S5 — Left. Island `>  Y0KONAD@Y0KOARCH` (user@host, uppercased) and, next to it,
+workspaces **1-5** of the focused monitor, with no island and no border.
+
+S6 — Center. Island with the current song `título - artista`, maximum 60 characters
+with `…`. Playing = `#f0f0e8`, paused = `#6a6a64`. With no player the island is absent.
+
+S7 — Right. One single island with `NET LINK|DOWN`, `VOL 100%|MUTE`, `MSG n`, date
+`SUN 06 DEC 26`, time `5:52 AM`. Always English and uppercase; label `#6a6a64`,
+value `#f0f0e8`. **No power-off icon.** If viable, add `TRAY n` (StatusNotifierItem).
+
+S8 — All monitors (`eDP-1` and `HDMI-A-1`).
+
+S9 — Music pick. "Elige el reproductor que está **sonando**; si no hay, el primero en
+pausa."
+
+S10 — Anti-ad. "Si la pestaña activa de Helium es de YouTube (título de ventana
+terminado en ` - YouTube - Helium`, sin el prefijo `(N) `) y su título difiere del de
+MPRIS mientras suena, muestra el título de la pestaña."
+
+S11 — Drum effect. "cuando cambia la canción, primero se resuelve el título nuevo y
+luego cada letra **gira como un tambor de revólver**: recorre su alfabeto en secuencia
+(minúsculas, mayúsculas y dígitos por separado) y se detiene en su carácter, de
+izquierda a derecha. Fotograma ~35 ms, la primera letra se detiene en el fotograma 5,
++1 por letra, solo las primeras 40 letras. Espacios, puntuación y CJK quedan fijos.
+Pausar o reanudar no dispara la animación."
+
+S12 — Performance. Target **≤ 10 MB PSS, ≤ 0.3 % CPU en reposo, 1 solo proceso**.
+"Sin lanzar `playerctl`, `nmcli`, `wpctl`, `niri msg` ni scripts por temporizador: todo
+se lee de forma nativa (D-Bus, PipeWire, netlink, socket de niri). Redibuja **solo
+cuando algo cambia**."
+
+S13 — Config. TOML at `~/.config/ribon/config.toml` with hot reload. "Todo lo del
+diseño anterior son **valores por defecto configurables**: geometría, fuente, tracking,
+colores, orden y selección de módulos, formatos de fecha, parámetros del efecto
+tambor." Plus `themes/default.toml` with the current black-and-white theme as a
+starting point.
+
+S14 — Verification. Every milestone verified with a `grim` capture compared to the
+design; unit tests for the pure parts (format, anti-ad, drum frames). "No cierres la
+sesión del usuario" and do not kill the running Yambar; test in parallel.
+
+S15 — Environment notes. Build `pipewire-sys` with
+`BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"` if `stdbool.h` fails.
+"Do not install system packages without asking. Report clearly what does not work."
+
+## Tasks
+
+- T1 — Cargo project, LICENSE/NOTICE, module skeleton, `.gitignore`. Commit.
+- T2 — M1: layer-shell window on every output, transparent, right size. (S1,S8) Commit.
+- T3 — M2: text renderer (cosmic-text -> shm), CJK fallback, tracking. (S3) Commit.
+- T4 — M3: islands, borders, anchors, metrics. (S1,S2) Commit.
+- T5 — M4a: native clock, host, network. (S7) Commit.
+- T6 — M4b: PipeWire volume collector. (S7) Commit.
+- T7 — M5: niri workspaces/windows over the socket. (S5) Commit.
+- T8 — M6: MPRIS music + anti-ad + drum. (S6,S9,S10,S11) Commit.
+- T9 — M7: TOML config, hot reload, themes/default.toml. (S13) Commit.
+- T10 — mako notification count and optional SNI tray. (S7) Commit.
+- T11 — Performance measurement + tuning. (S12) Commit.
+- T12 — Verification pass: grim captures per milestone + unit tests + report. (S14)
+
+## Log
+
+L1 (user, verbatim) — the full build brief for Ribon (Wayland status bar in Rust for
+niri), reproduced here unchanged:
+
+> # Prompt: construir **Ribon** (リボン), una barra de estado Wayland en Rust
+>
+> ## Objetivo
+> Crea **Ribon**, una barra de estado para Wayland escrita en Rust, para **niri**. Debe ser **rápida, ligera y 100 % personalizable**, y verse **exactamente** como el diseño de abajo. Ese diseño es el tema por defecto: cuando se quiera editar, se parte de él.
+>
+> ## Paso 0: aprende antes de escribir código (obligatorio)
+> Busca en internet y lee la documentación actual. No inventes APIs de memoria. Investiga:
+> - Cómo construir aplicaciones Wayland en Rust: `smithay-client-toolkit` (layer-shell), `calloop`, `wayland-client`.
+> - Render por CPU: `tiny-skia` o buffers `wl_shm` a mano, y texto con `cosmic-text` o `fontdue` (fuentes bitmap y fallback CJK).
+> - IPC de niri: socket `NIRI_SOCKET`, formato JSON de `niri msg -j workspaces|windows|event-stream`.
+> - MPRIS por D-Bus (`zbus`), volumen por PipeWire (crate `pipewire`), red por netlink o `/sys`, notificaciones de mako, bandeja StatusNotifierItem.
+> - Configuración TOML con `serde` y recarga en caliente.
+>
+> Referencias para estudiar (no copiar a ciegas, respetando licencias):
+> - `~/Projects/dbar` (Apache-2.0): barra Rust de 8 MB y 0,2 % CPU. Estudia su arquitectura, event loop y render.
+> - `piny4man/tablero` y `faervan/bar-rs` en GitHub.
+>
+> Resume en `NOTES.md` lo aprendido y las decisiones de arquitectura antes de programar.
+>
+> ## Diseño (tema por defecto, tomado de la barra Yambar actual)
+> Referencia en esta máquina: `~/.config/yambar/config.yml` y `~/.config/yambar/scripts/`. La barra son tres islas negras con borde fino gris, texto en mayúsculas, sobre fondo transparente.
+>
+> **Geometría**
+> - Arriba, altura **24 px**, separación del borde superior **8 px**, márgenes laterales 6 px, **8 px** entre islas.
+> - Fondo de la barra transparente. Cada isla: relleno `#000000` al 80 % y borde de **1 px `#8a8a84`**, esquinas **rectas** (radio 0), margen interno de 8 px.
+>
+> **Tipografía**
+> - **Terminess Nerd Font Mono**, 14 px, con **tracking de +1 px** entre letras (como el tema Retro de `elifouts/Dotfiles`).
+> - Fallback: **Noto Sans CJK JP** (13 px) para japonés, coreano y chino. Nunca deben salir cuadrados.
+>
+> **Colores**
+> - Texto normal `#d8d8d0`. Valores y títulos resaltados `#f0f0e8`. Etiquetas y pausa `#6a6a64`.
+> - Espacios de trabajo: activo = fondo `#f0f0e8` con texto `#000000`; existente `#9a9a94`; vacío `#4a4a46`.
+>
+> **Contenido**
+> - **Izquierda:** isla `>  Y0KONAD@Y0KOARCH` (usuario@host en mayúsculas) y, a su lado, los espacios de trabajo **1-5** del monitor enfocado, sin isla ni borde.
+> - **Centro:** isla con la canción actual `título - artista`, máximo 60 caracteres con `…`. Sonando = `#f0f0e8`; en pausa = `#6a6a64`. Sin reproductor, la isla no aparece.
+> - **Derecha:** una sola isla con `NET LINK|DOWN`, `VOL 100%|MUTE`, `MSG n` (notificaciones de mako), fecha `SUN 06 DEC 26` y hora `5:52 AM`. **Siempre en inglés y mayúsculas**, con la etiqueta en `#6a6a64` y el valor en `#f0f0e8`. **Sin icono de apagado.** Si es viable, añade `TRAY n` (StatusNotifierItem).
+> - Se muestra en **todos los monitores** (`eDP-1` y `HDMI-A-1`).
+>
+> **Comportamiento de la música**
+> 1. Elige el reproductor que está **sonando**; si no hay, el primero en pausa.
+> 2. **Anti-anuncio:** Helium (Chromium) publica el título del anuncio por MPRIS. Si la pestaña activa de Helium es de YouTube (título de ventana terminado en ` - YouTube - Helium`, sin el prefijo `(N) `) y su título difiere del de MPRIS mientras suena, muestra el título de la pestaña.
+> 3. **Efecto tambor:** cuando cambia la canción, primero se resuelve el título nuevo y luego cada letra **gira como un tambor de revólver**: recorre su alfabeto en secuencia (minúsculas, mayúsculas y dígitos por separado) y se detiene en su carácter, de izquierda a derecha. Fotograma ~35 ms, la primera letra se detiene en el fotograma 5, +1 por letra, solo las primeras 40 letras. Espacios, puntuación y CJK quedan fijos. Pausar o reanudar no dispara la animación.
+>
+> ## Requisitos de rendimiento (medir y reportar)
+> Línea base medida en esta máquina, para superar:
+>
+> | | PSS | CPU reposo | Procesos |
+> |---|---|---|
+> | dbar | 8,3 MB | 0,20 % | 1 |
+> | Waybar | 32,5 MB | 0,63 % | 1 |
+> | Yambar + mis scripts | 25,2 MB | 7,33 % | 9 |
+>
+> Meta de Ribon: **≤ 10 MB PSS, ≤ 0.3 % CPU en reposo, 1 solo proceso**. Sin lanzar `playerctl`, `nmcli`, `wpctl`, `niri msg` ni scripts por temporizador: todo se lee de forma nativa (D-Bus, PipeWire, netlink, socket de niri). Redibuja **solo cuando algo cambia**. Mide sumando PSS y CPU del proceso y sus hijos durante 30 s tras 10 s de calentamiento.
+>
+> ## Personalización
+> - Configuración en **TOML** (`~/.config/ribon/config.toml`) con **recarga en caliente**.
+> - Todo lo del diseño anterior son **valores por defecto configurables**: geometría, fuente, tracking, colores, orden y selección de módulos, formatos de fecha, parámetros del efecto tambor.
+> - Un archivo `themes/default.toml` con el tema blanco y negro actual, como punto de partida para ediciones.
+>
+> ## Cómo trabajar
+> - Hitos pequeños y verificables: 1) ventana layer-shell vacía → 2) texto y fuente → 3) islas y bordes → 4) módulos nativos → 5) niri → 6) música + anti-anuncio + tambor → 7) config TOML y recarga.
+> - Verifica cada hito con una captura (`grim`) comparada con el diseño. No des algo por terminado sin captura y medición.
+> - Pruebas unitarias para lo puro (formato, anti-anuncio, fotogramas del tambor).
+> - **No cierres la sesión del usuario** ni mates su Yambar actual hasta que Ribon iguale el diseño. Pruébala en paralelo.
+> - Entorno: Arch Linux, niri 26.04, Rust 1.100. Si compilar `pipewire-sys` falla con `stdbool.h`, usa `BINDGEN_EXTRA_CLANG_ARGS="-I$(gcc -print-file-name=include)"`.
+> - No instales paquetes del sistema sin preguntar. Informa con claridad lo que no funcione.
+
+L2 (agent, 2026-12-06) — Step 0 complete. Read the live host, the SCTK 0.21
+`simple_layer` example, the cosmic-text 0.19 crate sources, tiny-skia 0.11 usage in
+dbar, and dbar's collectors. Findings and decisions written to `NOTES.md`. Verified
+live: niri JSON shapes; helium owns `org.mpris.MediaPlayer2.chromium.instance1275`;
+the active Helium YouTube window title is `(114) Michael Jackson - You Rock My World
+(Official Video) - YouTube - Helium`, confirming the anti-ad prefix rule. Decision D1:
+build Ribon from scratch; vendor only dbar's D-Bus client (Apache-2.0) into
+`src/dbus.rs` with attribution.
+
+
+L3 (user, verbatim opening) — «# Corrección: Ribon no se ve igual que el diseño. Hay que
+igualarlo píxel a píxel. El diseño de Ribo…». The message continues; the concrete
+requirements it set, as the agent read and applied them, are recorded in L4. This is a
+correction to S2, S3 and S14 (sharper, not different), and it does not reopen any task
+that was already verified against the new criterion.
+
+L4 (agent, 2026-12-06) — the correction's requirements, as applied:
+- `reference/` is the single source of truth: `bar-hdmi-top.png`, `yambar/config.yml`,
+  `yambar/scripts/{ws.sh,status.sh,music.py}`, `fonts/TerminessNerdFontMono-Regular.ttf`.
+- Font: Terminess Nerd Font Mono at **14 px** (pixels, not points), hinting on,
+  grayscale anti-aliasing, integer pixel alignment, no subpixel. CJK fallback
+  Noto Sans CJK JP at 13 px. No other "similar" font. Load by family, **log the actual
+  loaded file at startup**.
+- Verification: run on `HDMI-A-1`, `grim -o HDMI-A-1`, crop `3440x60+0+0`, compare with
+  `magick compare -metric AE` plus a 300 % zoom, zone by zone (left island, workspaces,
+  centre island, right island). Show the comparison before declaring done, and report
+  any unavoidable difference.
+- Extract the exact values from `config.yml` first and confirm the implementation uses
+  them.
+- Do not close the session and do not kill the running Yambar; test in parallel.
+
+L5 (agent, 2026-12-06) — what the measurements in L4 showed, and what each one cost:
+
+1. `reference/fonts/TerminessNerdFontMono-Regular.ttf` and
+   `/usr/share/fonts/TTF/TerminessNerdFontMono-Regular.ttf` are byte-identical
+   (md5 `cd3185258f68acce344dd06bb545c0b9`), and the startup log names that file, so the
+   font S3 demands is the font that is loaded.
+2. The soft text was not a font-selection problem. The Terminess TTF carries embedded
+   bitmap strikes (`EBDT`/`EBLC`); FreeType-backed toolkits use them, and cosmic-text's
+   own rasteriser only offers outline and colour sources. `src/text.rs` now rasterises
+   each glyph through swash directly, trying `Source::Bitmap(ExactSize)` before
+   `Source::Outline`; text is pixel-crisp like the reference.
+3. Yambar's `margin` does **not** double but its `spacing` does: `spacing: 8` renders as
+   16, `spacing: 6` as 12, `spacing: 14` as 28, while `margin: 8` is 8 each side. Every
+   group is now set from the measured figure (`gap = 16`, workspace `gap = 0`,
+   right-group `spacing = 28`, `ModuleCfg::gap()` = 12).
+4. The centre island takes `margin: 10` in `config.yml`, not the 8 the host island and
+   the right-hand list use, so the centre group carries `padding = 10`.
+5. `main.rs` overwrote `app.config.path` with the command-line value, which is empty when
+   the default file is used - so hot reload never watched anything. It no longer
+   overwrites it, `watch_config` falls back to the default path so a config file created
+   later is picked up, and one save's two inotify events now cause one reload.
+6. The bar repainted on every frame the compositor offered (2328 paints in 10 s): with two
+   monitors one bar is always waiting for its frame callback, so the single `dirty` flag
+   could never be cleared. `Bar::needs_draw` is per bar now, and `Event::Music` no longer
+   calls `changed()` unconditionally - Chromium emits MPRIS signals continuously, and each
+   one was a full repaint.
+7. The notification count is read natively from mako's `ListNotifications` on
+   `org.freedesktop.Notifications` at `/fr/emersion/Mako` (not `makoctl`), and verified
+   end to end: a `notify-send` moved `MSG` 0 -> 1 and `makoctl dismiss -a` moved it back.
+   The tray module reads `RegisteredStatusNotifierItems` from
+   `org.kde.StatusNotifierWatcher`; there is no watcher on this machine, so it was not
+   exercised live and it is left out of the default theme (the reference has no tray).
+8. `spacing: 8` at bar level is what puts 16 px between the host island and the first
+   workspace digit, and the workspace digits are `margin: 5` with `spacing: 0`, so the
+   digit pitch is 17 px. Both were measured from the reference and both match.

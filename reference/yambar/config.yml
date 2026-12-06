@@ -1,0 +1,92 @@
+# Barra yambar estilo "Retro" (Terminess Nerd Font Mono, 14 px, barra 24, mayusculas).
+bg_island: &bg_island {background: {color: 000000cc}}
+border: &border {border: {size: 1, color: 8a8a84ff}}
+island: &island {stack: [*bg_island, *border]}
+
+bar:
+  height: 24
+  location: top
+  layer: top
+  margin: 6
+  border: {width: 0, top-margin: 8}
+  spacing: 8
+  font: Terminess Nerd Font Mono:pixelsize=14, Noto Sans CJK JP:pixelsize=13
+  foreground: d8d8d0ff
+  background: 00000000
+
+  left:
+    - script:
+        path: /bin/sh
+        args: ["-c", "echo 'x|string|x'; echo; sleep infinity"]
+        content:
+          string: {text: ">  Y0KONAD@Y0KOARCH", margin: 8, deco: *island}
+    - script:
+        path: /home/y0konad/.config/yambar/scripts/ws.sh
+        content:
+          list:
+            spacing: 0
+            items:
+              - map:
+                  conditions:
+                    ws1 == 2: {string: {text: "1", margin: 5, foreground: 000000ff, deco: {background: {color: f0f0e8ff}}}}
+                    ws1 == 1: {string: {text: "1", margin: 5, foreground: 9a9a94ff}}
+                  default: {string: {text: "1", margin: 5, foreground: 4a4a46ff}}
+              - map:
+                  conditions:
+                    ws2 == 2: {string: {text: "2", margin: 5, foreground: 000000ff, deco: {background: {color: f0f0e8ff}}}}
+                    ws2 == 1: {string: {text: "2", margin: 5, foreground: 9a9a94ff}}
+                  default: {string: {text: "2", margin: 5, foreground: 4a4a46ff}}
+              - map:
+                  conditions:
+                    ws3 == 2: {string: {text: "3", margin: 5, foreground: 000000ff, deco: {background: {color: f0f0e8ff}}}}
+                    ws3 == 1: {string: {text: "3", margin: 5, foreground: 9a9a94ff}}
+                  default: {string: {text: "3", margin: 5, foreground: 4a4a46ff}}
+              - map:
+                  conditions:
+                    ws4 == 2: {string: {text: "4", margin: 5, foreground: 000000ff, deco: {background: {color: f0f0e8ff}}}}
+                    ws4 == 1: {string: {text: "4", margin: 5, foreground: 9a9a94ff}}
+                  default: {string: {text: "4", margin: 5, foreground: 4a4a46ff}}
+              - map:
+                  conditions:
+                    ws5 == 2: {string: {text: "5", margin: 5, foreground: 000000ff, deco: {background: {color: f0f0e8ff}}}}
+                    ws5 == 1: {string: {text: "5", margin: 5, foreground: 9a9a94ff}}
+                  default: {string: {text: "5", margin: 5, foreground: 4a4a46ff}}
+
+  center:
+    - script:
+        path: /home/y0konad/.config/yambar/scripts/music.py
+        content:
+          map:
+            conditions:
+              state == 1:
+                string: {text: "{track}", max: 60, margin: 10, foreground: f0f0e8ff, deco: *island}
+              state == 2:
+                string: {text: "{track}", max: 60, margin: 10, foreground: 6a6a64ff, deco: *island}
+            default: {empty: {}}
+
+  right:
+    - script:
+        path: /home/y0konad/.config/yambar/scripts/status.sh
+        content:
+          list:
+            margin: 8
+            spacing: 14
+            deco: *island
+            items:
+              - list:
+                  spacing: 6
+                  items:
+                    - string: {text: "NET", foreground: 6a6a64ff}
+                    - string: {text: "{net}", foreground: f0f0e8ff}
+              - list:
+                  spacing: 6
+                  items:
+                    - string: {text: "VOL", foreground: 6a6a64ff}
+                    - string: {text: "{vol}", foreground: f0f0e8ff}
+              - list:
+                  spacing: 6
+                  items:
+                    - string: {text: "MSG", foreground: 6a6a64ff}
+                    - string: {text: "{msg}", foreground: f0f0e8ff}
+              - string: {text: "{date}", foreground: f0f0e8ff}
+              - string: {text: "{time}", foreground: f0f0e8ff}

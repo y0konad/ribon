@@ -1,0 +1,6 @@
+/target
+*.log
+# The reference font is the system font, byte-identical (md5 cd3185258f68acce344dd06bb545c0b9)
+# to /usr/share/fonts/TTF/TerminessNerdFontMono-Regular.ttf, which is the file Ribon
+# loads and logs. The copy here is for comparison only, so it is not kept in git.
+/reference/fonts
