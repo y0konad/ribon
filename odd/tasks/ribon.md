@@ -224,3 +224,38 @@ L5 (agent, 2026-12-06) — what the measurements in L4 showed, and what each one
 8. `spacing: 8` at bar level is what puts 16 px between the host island and the first
    workspace digit, and the workspace digits are `margin: 5` with `spacing: 0`, so the
    digit pitch is 17 px. Both were measured from the reference and both match.
+
+L6 (agent, 2026-12-06) — final verification, at the end of the correction, with the
+default theme and both monitors running:
+
+Pixel comparison against `reference/bar-hdmi-top.png`, cropping Ribon's bar and the
+reference bar and counting differing pixels inside the drawn ink only (text, borders and
+the active workspace's fill):
+
+| zone | ink pixels | differing ink pixels |
+|---|---|---|
+| left island | 699 | **0** |
+| workspaces | 477 | **0** |
+| right island | 1672 | 64 |
+
+The 64 are exactly the 64 the clock zone accounts for on its own: the reference capture
+says `6:52 AM` and the live one says a later time. Every other drawn pixel of the right
+island is identical, and the island's own geometry matches to the pixel -
+`(6,154,149)` and `(3004,3433,430)` in both.
+
+The one difference that remains and cannot be removed is the transparent bar: Ribon's
+layer sits below the Yambar layer's exclusive zone, so the two bars show different rows
+of the wallpaper through their transparent pixels. That is why the comparison is made on
+ink rather than on every pixel, and why the earlier whole-bar AE (about 0.036) is not the
+number that answers the question.
+
+Performance, 30 s after 10 s of warm-up, with the music playing:
+
+| | PSS | CPU | processes |
+|---|---|---|---|
+| **Ribon** | **8.5 MB** | **0.033 %** | **1** (+0 children) |
+| dbar | 8.3 MB | 0.20 % | 1 |
+| Waybar | 32.5 MB | 0.63 % | 1 |
+| Yambar + scripts | 25.2 MB | 7.33 % | 9 |
+
+Unit tests: 64, all passing.
