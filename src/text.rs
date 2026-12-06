@@ -13,8 +13,15 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 
 use crate::color::Color;
 
-/// How many shaped strings are kept before the cache is dropped whole.
-const SHAPED_KEPT: usize = 256;
+/// How many shaped strings are kept before the oldest is dropped.
+///
+/// Sized from measurement, not taste. A quiet bar holds about 63, and each one costs
+/// about 8 KB of heap. The drum is what makes this a bound worth having: one song change
+/// shapes about 45 strings it will never ask for again - frame 1 is never drawn twice -
+/// and at a larger cap they push the strings that *are* asked for again (the host, the
+/// workspaces, the labels) out of the cache and get reshaped on every frame. 128 leaves
+/// the steady set alone and still caps the transient burst at about a megabyte.
+const SHAPED_KEPT: usize = 128;
 /// How many rasterised glyphs cosmic-text may hold before its unbounded cache is reset.
 const GLYPHS_KEPT: usize = 2048;
 
