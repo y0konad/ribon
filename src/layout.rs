@@ -6,7 +6,7 @@
 
 use crate::clock;
 use crate::color::Color;
-use crate::config::{Config, ModuleCfg, ModuleKind, Placed, Position, ThemeColors};
+use crate::config::{Config, ModuleCfg, ModuleKind, Position, ThemeColors};
 use crate::model::{self, Model, WsState};
 use crate::render::{Frame, Item};
 use crate::text::TextRenderer;
@@ -32,11 +32,28 @@ struct ModuleLayout {
 }
 
 struct GroupLayout {
-    group: Placed,
+    position: Position,
+    island: bool,
     padding: f32,
     spacing: f32,
     width: f32,
     modules: Vec<ModuleLayout>,
+}
+
+impl GroupLayout {
+    /// The island's width, from what its modules measure right now.
+    fn recompute_width(&mut self) {
+        let inner: f32 = self.modules.iter().map(ModuleLayout::width).sum();
+        // A group with nothing to show (no player, no tray) draws nothing at all: it
+        // neither shows an island nor keeps the space one would take.
+        let empty = self.modules.iter().all(|m| m.segs.is_empty());
+        let count = self.modules.len().saturating_sub(1) as f32;
+        self.width = if empty {
+            0.0
+        } else {
+            2.0 * self.padding + inner + self.spacing * count
+        };
+    }
 }
 
 impl ModuleLayout {
@@ -47,39 +64,71 @@ impl ModuleLayout {
     }
 }
 
-/// The text the center island shows for the current track, truncated to `max`.
-pub fn music_text(m: &Model, max: usize) -> Option<String> {
-    let music = m.music.as_ref()?;
-    Some(model::truncate(&music.title, max))
+/// The text the center island shows right now: the active/held track if any,
+/// otherwise the rotating 4-word coding/motivation idle quote.
+pub fn center_text(config: &Config, m: &Model) -> Option<String> {
+    let music_cfg = config
+        .groups
+        .iter()
+        .flat_map(|g| &g.modules)
+        .find(|m| m.kind == ModuleKind::Music)?;
+    module_music_text(music_cfg, m)
+}
+
+fn module_music_text(cfg: &ModuleCfg, m: &Model) -> Option<String> {
+    let raw = match m.music.as_ref() {
+        Some(music) => music.title.clone(),
+        None => {
+            let rotate = cfg.idle_rotate_secs.unwrap_or(300);
+            model::select_idle_quote(cfg.idle_quotes.as_deref(), m.now, rotate)?
+        }
+    };
+    Some(match cfg.max {
+        Some(max) => model::truncate(&raw, max),
+        None => raw,
+    })
 }
 
 /// Build one bar's frame at the given width.
 ///
-/// `display` overrides the music text while the drum effect is running.
+/// `display` overrides the music text while the drum effect is running. `scale` is the
+/// compositor's buffer scale: the frame is built in physical pixels, so a 2x output gets
+/// geometry and text at twice the size and the buffer is declared at that scale, instead
+/// of being stretched to fit.
 pub fn build(
     config: &Config,
     model: &Model,
     text: &mut TextRenderer,
     width: f32,
     display: Option<&str>,
+    scale: f32,
 ) -> Frame {
-    let height = config.bar.height;
+    let scale = if scale.is_finite() && scale >= 1.0 {
+        scale
+    } else {
+        1.0
+    };
+    let height = config.bar.height * scale;
     // The surface is exactly the bar: the top margin is the layer's own margin, so the
     // island starts at the surface's first row.
     let top = 0.0;
-    let size = config.bar.font_size;
-    let side = config.bar.side_margin;
-    let gap = config.bar.gap;
-    let line = text.line_height();
+    let size = config.bar.font_size * scale;
+    let side = config.bar.side_margin * scale;
+    let gap = config.bar.gap * scale;
+    let line = text.line_height_for(size);
     let text_y = top + (height - line) / 2.0;
 
     // Measure every group first: an anchor needs all its widths before it can be placed.
     let mut groups: Vec<GroupLayout> = Vec::with_capacity(config.groups.len());
     for group in &config.groups {
-        let padding = if group.island { group.padding } else { 0.0 };
+        let padding = if group.island {
+            group.padding * scale
+        } else {
+            0.0
+        };
         let mut modules = Vec::with_capacity(group.modules.len());
         for module in &group.modules {
-            let segs = module_segments(module, model, &config.theme, display);
+            let segs = module_segments(module, model, &config.theme, display, scale);
             let measured: Vec<MeasuredSeg> = segs
                 .into_iter()
                 .map(|seg| {
@@ -89,26 +138,19 @@ pub fn build(
                 .collect();
             modules.push(ModuleLayout {
                 segs: measured,
-                gap: module.gap(),
+                gap: module.gap() * scale,
             });
         }
-        let inner: f32 = modules.iter().map(ModuleLayout::width).sum();
-        // A group with nothing to show (no player, no tray) draws nothing at all: it
-        // neither shows an island nor keeps the space one would take.
-        let empty = modules.iter().all(|m| m.segs.is_empty());
-        let count = modules.len().saturating_sub(1) as f32;
-        let width = if empty {
-            0.0
-        } else {
-            2.0 * padding + inner + group.spacing * count
-        };
-        groups.push(GroupLayout {
-            group: group.clone(),
+        let mut layout = GroupLayout {
+            position: group.position,
+            island: group.island,
             padding,
-            spacing: group.spacing,
-            width,
+            spacing: group.spacing * scale,
+            width: 0.0,
             modules,
-        });
+        };
+        layout.recompute_width();
+        groups.push(layout);
     }
 
     // Where each anchor begins.
@@ -117,42 +159,76 @@ pub fn build(
         groups
             .iter()
             .enumerate()
-            .filter(|(_, g)| g.group.position == want)
+            .filter(|(_, g)| g.position == want)
             .map(|(i, _)| i)
             .collect()
     };
 
     let left_idx = at(&groups, Position::Left);
-    let mut x = side;
-    let mut left_end = side;
-    for &i in &left_idx {
-        placed[i] = Some(x);
-        x += groups[i].width + gap;
-        left_end = x - gap;
-    }
-
     let right_idx = at(&groups, Position::Right);
-    let right_total: f32 = right_idx.iter().map(|&i| groups[i].width).sum::<f32>()
-        + gap * right_idx.len().saturating_sub(1) as f32;
-    let mut rx = width - side - right_total;
-    let right_start = rx;
-    for &i in &right_idx {
-        placed[i] = Some(rx);
-        rx += groups[i].width + gap;
+    let centre_idx = at(&groups, Position::Center);
+
+    let mut left_end = place_row(&groups, &mut placed, &left_idx, side, gap);
+    if !left_idx.is_empty() && left_end > width - side {
+        // The bar is narrower than the readings on its left: their text gives first, so the
+        // bar still starts where the design puts it.
+        for &i in &left_idx {
+            placed[i] = None;
+        }
+        shrink(
+            &mut groups,
+            &left_idx,
+            left_end - (width - side),
+            text,
+            size,
+        );
+        left_end = place_row(&groups, &mut placed, &left_idx, side, gap);
+    }
+    if !left_idx.is_empty() && left_end > width - side {
+        for &i in &left_idx {
+            placed[i] = None;
+        }
+        log::debug!("a bar {width} wide has no room for the left-hand readings");
+        left_end = side;
     }
 
-    let centre_idx = at(&groups, Position::Center);
-    let centre_total: f32 = centre_idx.iter().map(|&i| groups[i].width).sum::<f32>()
-        + gap * centre_idx.len().saturating_sub(1) as f32;
-    if centre_total > 0.0 {
+    let mut right_total = anchored_total(&groups, &right_idx, gap);
+    let mut right_start = width - side - right_total;
+    if !right_idx.is_empty() && right_start < left_end + gap {
+        // The right anchor would ride over the left island on a narrow bar. Its text gives
+        // the same way the centre's does, rather than the two being drawn on top of each
+        // other.
+        shrink(
+            &mut groups,
+            &right_idx,
+            (left_end + gap) - right_start,
+            text,
+            size,
+        );
+        right_total = anchored_total(&groups, &right_idx, gap);
+        right_start = width - side - right_total;
+    }
+    if !right_idx.is_empty() && right_start < left_end + gap {
+        log::debug!("a bar {width} wide has no room for the right-hand readings");
+    } else {
+        place_row(&groups, &mut placed, &right_idx, right_start, gap);
+    }
+
+    // The room between the two outer anchors is all the centre may ever use. When what it
+    // wants to show is wider than that, the title is what gives: cutting it keeps every
+    // island where the design puts it, where letting it grow would push it under its
+    // neighbours. A centre that cannot fit even cut is not drawn at all.
+    let room = (right_start - left_end - 2.0 * gap).max(0.0);
+    let centre_total = anchored_total(&groups, &centre_idx, gap);
+    if centre_total > room {
+        shrink(&mut groups, &centre_idx, centre_total - room, text, size);
+    }
+    let centre_total = anchored_total(&groups, &centre_idx, gap);
+    if centre_total > 0.0 && centre_total <= room {
         let lower = (left_end + gap).max(0.0);
         let upper = (right_start - gap - centre_total).max(lower);
         let start = ((width - centre_total) / 2.0).clamp(lower, upper.max(lower));
-        let mut cx = start;
-        for &i in &centre_idx {
-            placed[i] = Some(cx);
-            cx += groups[i].width + gap;
-        }
+        place_row(&groups, &mut placed, &centre_idx, start, gap);
     }
 
     // Emit.
@@ -165,7 +241,7 @@ pub fn build(
         if group.width <= 0.0 {
             continue;
         }
-        if group.group.island {
+        if group.island {
             frame.items.push(Item::Rect {
                 x: x0,
                 y: top,
@@ -208,12 +284,104 @@ pub fn build(
     frame
 }
 
+/// The width of a set of anchored groups plus the gap between them.
+fn anchored_total(groups: &[GroupLayout], indexes: &[usize], gap: f32) -> f32 {
+    indexes.iter().map(|&i| groups[i].width).sum::<f32>()
+        + gap * indexes.len().saturating_sub(1) as f32
+}
+
+/// Put one anchor's groups in order from `start`, and say where the last one ends.
+fn place_row(
+    groups: &[GroupLayout],
+    placed: &mut [Option<f32>],
+    indexes: &[usize],
+    start: f32,
+    gap: f32,
+) -> f32 {
+    let mut x = start;
+    for &i in indexes {
+        placed[i] = Some(x);
+        x += groups[i].width + gap;
+    }
+    if indexes.is_empty() {
+        start
+    } else {
+        x - gap
+    }
+}
+
+/// Cut the text in `indexes` until the anchor is `excess` narrower, and re-measure it.
+///
+/// A segment cut down to nothing is dropped, so a module with no text left stops holding
+/// an island open.
+fn shrink(
+    groups: &mut [GroupLayout],
+    indexes: &[usize],
+    excess: f32,
+    text: &mut TextRenderer,
+    size: f32,
+) {
+    let mut excess = excess;
+    for &i in indexes {
+        for module in &mut groups[i].modules {
+            for seg in &mut module.segs {
+                if excess <= 0.0 {
+                    break;
+                }
+                let wanted = (seg.width - excess).max(0.0);
+                let (fitted, measured) = fit_to_width(text, &seg.seg.text, size, wanted);
+                excess -= seg.width - measured;
+                seg.width = measured;
+                seg.seg.text = fitted;
+            }
+        }
+        groups[i]
+            .modules
+            .retain(|module| module.segs.iter().any(|seg| !seg.seg.text.is_empty()));
+        groups[i].recompute_width();
+    }
+}
+
+/// The longest prefix of `content` that fits in `max_width`, with an ellipsis when it had
+/// to be cut, and what it measures.
+///
+/// The cut is by character, never by byte: a title can be any script, and slicing a string
+/// on a byte boundary that is not a character boundary is a panic.
+fn fit_to_width(text: &mut TextRenderer, content: &str, size: f32, max_width: f32) -> (String, f32) {
+    let full = text.measure(content, size);
+    if full <= max_width {
+        return (content.to_string(), full);
+    }
+    let characters: Vec<char> = content.chars().collect();
+    let mut best = (String::new(), 0.0);
+    let mut low = 0usize;
+    let mut high = characters.len();
+    while low <= high {
+        let mid = (low + high) / 2;
+        let mut candidate: String = characters[..mid].iter().collect();
+        if mid > 0 {
+            candidate.push('…');
+        }
+        let measured = text.measure(&candidate, size);
+        if measured <= max_width {
+            best = (candidate, measured);
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    best
+}
+
 /// The label/value pairs, or the single values, a module contributes.
 fn module_segments(
     cfg: &ModuleCfg,
     model: &Model,
     theme: &ThemeColors,
     display: Option<&str>,
+    scale: f32,
 ) -> Vec<Seg> {
     let value = |text: String| Seg {
         text,
@@ -250,7 +418,7 @@ fn module_segments(
         }
         ModuleKind::Workspaces => {
             let count = cfg.count.unwrap_or(5);
-            let pad = cfg.pad.unwrap_or(0.0);
+            let pad = cfg.pad.unwrap_or(0.0) * scale;
             let mut out = Vec::new();
             for idx in 1..=count {
                 let state = model
@@ -274,34 +442,44 @@ fn module_segments(
             out
         }
         ModuleKind::Music => {
-            let Some(music) = model.music.as_ref() else {
+            let Some(base) = module_music_text(cfg, model) else {
                 return Vec::new();
             };
             let text = match display {
                 Some(text) => text.to_string(),
-                None => match cfg.max {
-                    Some(max) => model::truncate(&music.title, max),
-                    None => music.title.clone(),
-                },
+                None => base,
+            };
+            let color = match model.music.as_ref() {
+                Some(music) if music.playing => theme.strong,
+                Some(_) => theme.label,
+                None => theme.text,
             };
             vec![Seg {
                 text,
-                color: if music.playing {
-                    theme.strong
-                } else {
-                    theme.label
-                },
+                color,
                 bg: None,
                 pad: 0.0,
             }]
         }
         ModuleKind::Net => {
-            let state = match model.net_up {
-                Some(true) => "LINK",
-                Some(false) => "DOWN",
-                None => "-",
+            let show_ip = cfg.show_ip.unwrap_or(true);
+            let state = match model.net.as_ref() {
+                Some(net) if show_ip => match (&net.ip, net.vpn, net.up) {
+                    (Some(ip), true, _) => format!("VPN {ip}"),
+                    (Some(ip), false, _) => ip.clone(),
+                    (None, _, true) => "LINK".to_string(),
+                    (None, _, false) => "DOWN".to_string(),
+                },
+                Some(net) => {
+                    if net.up {
+                        "LINK".to_string()
+                    } else {
+                        "DOWN".to_string()
+                    }
+                }
+                None => "-".to_string(),
             };
-            named(cfg.label.as_deref().unwrap_or("NET"), state.to_string())
+            named(cfg.label.as_deref().unwrap_or("NET"), state)
         }
         ModuleKind::Volume => {
             let state = match model.volume {
@@ -318,6 +496,16 @@ fn module_segments(
         ModuleKind::Tray => {
             let n = model.tray.unwrap_or(0);
             named(cfg.label.as_deref().unwrap_or("TRAY"), n.to_string())
+        }
+        ModuleKind::Cpu => {
+            let state = model.sys.map_or("-".to_string(), |s| format!("{}%", s.cpu));
+            named(cfg.label.as_deref().unwrap_or("CPU"), state)
+        }
+        ModuleKind::Ram => {
+            let state = model
+                .sys
+                .map_or("-".to_string(), |s| format!("{}.{}G", s.ram_tenths_gib / 10, s.ram_tenths_gib % 10));
+            named(cfg.label.as_deref().unwrap_or("RAM"), state)
         }
         ModuleKind::Clock => {
             let fmt = cfg.format.clone().unwrap_or_else(|| "%H:%M".to_string());
@@ -346,7 +534,7 @@ fn module_segments(
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::model::{Music, Volume};
+    use crate::model::{Music, NetState, Volume};
 
     /// A model with nothing in it, which each test fills in with what it is about.
     fn quiet() -> Model {
@@ -355,16 +543,28 @@ mod tests {
             host: "y0koarch".into(),
             workspaces: Vec::new(),
             music: None,
-            net_up: None,
+            net: None,
             volume: None,
             notifications: None,
             tray: None,
+            sys: None,
             now: 0,
         }
     }
 
     fn theme() -> crate::config::ThemeColors {
         Config::parse(crate::config::DEFAULT_TOML).unwrap().theme
+    }
+
+    /// A real text renderer, so the widths in these tests are the widths the bar draws.
+    fn renderer(cfg: &Config) -> TextRenderer {
+        TextRenderer::new(
+            &cfg.bar.font,
+            cfg.bar.font_size,
+            &cfg.bar.fallback,
+            cfg.bar.fallback_size,
+            cfg.bar.tracking,
+        )
     }
 
     fn music_seg(music: Option<Music>) -> Vec<Seg> {
@@ -377,7 +577,7 @@ mod tests {
             .flat_map(|g| &g.modules)
             .find(|m| m.kind == ModuleKind::Music)
             .expect("the default theme shows what is playing");
-        module_segments(module, &model, &theme(), None)
+        module_segments(module, &model, &theme(), None, 1.0)
     }
 
     #[test]
@@ -404,8 +604,25 @@ mod tests {
     }
 
     #[test]
-    fn no_player_means_no_island_at_all() {
-        assert!(music_seg(None).is_empty());
+    fn no_player_shows_a_four_word_coding_quote_by_default() {
+        let segs = music_seg(None);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text.split_whitespace().count(), 4);
+        assert_eq!(segs[0].color, theme().text);
+    }
+
+    #[test]
+    fn empty_idle_quotes_override_hides_the_island_when_idle() {
+        let model = quiet();
+        let mut module = Config::parse(crate::config::DEFAULT_TOML)
+            .unwrap()
+            .groups
+            .into_iter()
+            .flat_map(|g| g.modules)
+            .find(|m| m.kind == ModuleKind::Music)
+            .unwrap();
+        module.idle_quotes = Some(Vec::new());
+        assert!(module_segments(&module, &model, &theme(), None, 1.0).is_empty());
     }
 
     #[test]
@@ -433,7 +650,7 @@ mod tests {
             .flat_map(|g| &g.modules)
             .find(|m| m.kind == ModuleKind::Music)
             .unwrap();
-        let segs = module_segments(module, &model, &theme(), Some("spinning"));
+        let segs = module_segments(module, &model, &theme(), Some("spinning"), 1.0);
         assert_eq!(segs[0].text, "spinning");
     }
 
@@ -449,7 +666,7 @@ mod tests {
         let texts = |volume: Option<Volume>| {
             let mut model = quiet();
             model.volume = volume;
-            let segs = module_segments(module, &model, &theme(), None);
+            let segs = module_segments(module, &model, &theme(), None, 1.0);
             segs.into_iter().map(|s| s.text).collect::<Vec<_>>()
         };
         assert_eq!(texts(Some(Volume { percent: 100, muted: false })), ["VOL", "100%"]);
@@ -457,7 +674,99 @@ mod tests {
     }
 
     #[test]
-    fn the_link_module_says_link_or_down() {
+    fn a_title_too_wide_for_the_bar_never_pushes_the_islands_together() {
+        // The title is the only thing that may give: the islands keep the design's three
+        // places, and a centre that cannot fit even cut is dropped rather than drawn over
+        // its neighbours.
+        let cfg = Config::parse(crate::config::DEFAULT_TOML).unwrap();
+        let mut text = renderer(&cfg);
+        let mut model = quiet();
+        model.music = Some(Music {
+            title: "W".repeat(400),
+            playing: true,
+        });
+        for width in [520.0f32, 800.0, 1920.0, 3440.0] {
+            let frame = build(&cfg, &model, &mut text, width, None, 1.0);
+            let mut islands: Vec<(f32, f32)> = Vec::new();
+            for item in &frame.items {
+                match item {
+                    Item::Rect {
+                        x,
+                        w,
+                        border: Some(_),
+                        ..
+                    } => {
+                        assert!(*x >= -0.01, "island starts before the bar at {width}: {x}");
+                        assert!(
+                            x + w <= width + 0.01,
+                            "island leaves the bar at {width}: {x} + {w}"
+                        );
+                        islands.push((*x, *w));
+                    }
+                    Item::Rect { x, w, .. } => {
+                        assert!(
+                            *x >= -0.01 && x + w <= width + 0.01,
+                            "a block leaves the bar at {width}: {x} + {w}"
+                        );
+                    }
+                    Item::Text { x, .. } => {
+                        assert!(*x >= -0.01 && *x <= width, "text leaves the bar at {width}: {x}");
+                    }
+                }
+            }
+            islands.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for pair in islands.windows(2) {
+                assert!(
+                    pair[0].0 + pair[0].1 <= pair[1].0 + 0.01,
+                    "two islands overlap at {width}: {pair:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_two_times_bar_is_built_at_twice_the_size() {
+        // A hi-dpi output configures the surface in logical pixels and takes a buffer at the
+        // buffer scale: the frame has to be built in physical ones, or the compositor
+        // stretches a bar whose text is half the size it asked for.
+        let cfg = Config::parse(crate::config::DEFAULT_TOML).unwrap();
+        let mut text = renderer(&cfg);
+        let mut model = quiet();
+        model.music = Some(Music {
+            title: "A track".into(),
+            playing: true,
+        });
+
+        let one = build(&cfg, &model, &mut text, 960.0, None, 1.0);
+        let two = build(&cfg, &model, &mut text, 1920.0, None, 2.0);
+        let island_height = |frame: &Frame| {
+            frame.items.iter().find_map(|item| match item {
+                Item::Rect { h, .. } => Some(*h),
+                _ => None,
+            })
+        };
+        let text_size = |frame: &Frame| {
+            frame.items.iter().find_map(|item| match item {
+                Item::Text { size, .. } => Some(*size),
+                _ => None,
+            })
+        };
+        assert_eq!(island_height(&one), Some(24.0));
+        assert_eq!(island_height(&two), Some(48.0));
+        assert_eq!(text_size(&one), Some(14.0));
+        assert_eq!(text_size(&two), Some(28.0));
+        for item in &two.items {
+            match item {
+                Item::Rect { x, w, .. } => {
+                    assert!(*x >= -0.01 && x + w <= 1920.0 + 0.01, "a block leaves the buffer");
+                }
+                Item::Text { x, .. } => assert!(*x >= -0.01 && *x <= 1920.0),
+            }
+        }
+    }
+
+    #[test]
+    fn the_net_module_shows_vpn_ip_lan_ip_link_or_down() {
         let cfg = Config::parse(crate::config::DEFAULT_TOML).unwrap();
         let module = cfg
             .groups
@@ -465,12 +774,21 @@ mod tests {
             .flat_map(|g| &g.modules)
             .find(|m| m.kind == ModuleKind::Net)
             .unwrap();
-        let text = |up: Option<bool>| {
+        let text = |net: Option<NetState>| {
             let mut model = quiet();
-            model.net_up = up;
-            module_segments(module, &model, &theme(), None)[1].text.clone()
+            model.net = net;
+            module_segments(module, &model, &theme(), None, 1.0)[1].text.clone()
         };
-        assert_eq!(text(Some(true)), "LINK");
-        assert_eq!(text(Some(false)), "DOWN");
+        assert_eq!(
+            text(Some(NetState { up: true, ip: Some("10.10.14.23".into()), vpn: true })),
+            "VPN 10.10.14.23"
+        );
+        assert_eq!(
+            text(Some(NetState { up: true, ip: Some("192.168.1.50".into()), vpn: false })),
+            "192.168.1.50"
+        );
+        assert_eq!(text(Some(NetState { up: true, ip: None, vpn: false })), "LINK");
+        assert_eq!(text(Some(NetState { up: false, ip: None, vpn: false })), "DOWN");
+        assert_eq!(text(None), "-");
     }
 }

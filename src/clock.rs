@@ -117,7 +117,11 @@ pub fn format(tm: &Tm, fmt: &str) -> String {
             }
             'H' => out.push_str(&padded(tm.hour, 2, pad)),
             'I' => out.push_str(&padded(hour12, 2, pad)),
-            'l' => out.push_str(&format!("{:>2}", hour12)),
+            'l' => out.push_str(&if pad {
+                format!("{:>2}", hour12)
+            } else {
+                hour12.to_string()
+            }),
             'M' => out.push_str(&padded(tm.min, 2, pad)),
             'S' => out.push_str(&padded(tm.sec, 2, pad)),
             'm' => out.push_str(&padded(tm.month, 2, pad)),
@@ -164,6 +168,9 @@ mod tests {
         let tm = at(5, 7);
         assert_eq!(format(&tm, "%I:%M"), "05:07");
         assert_eq!(format(&tm, "%-I:%-M"), "5:7");
+        // `%l` is the space-padded hour; the `-` modifier drops the padding here too.
+        assert_eq!(format(&tm, "%l:%M"), " 5:07");
+        assert_eq!(format(&tm, "%-l:%M"), "5:07");
     }
 
     #[test]

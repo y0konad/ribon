@@ -37,7 +37,7 @@ ws_empty = "#4a4a46"
 frame_ms = 35        # one frame of the revolver effect
 start_frame = 5      # the frame the first letter stops on
 step = 1             # extra frames per letter after that
-max_chars = 40       # only the first N letters spin
+max_chars = 0        # 0 = animate every letter in the title; > 0 = cap at first N letters
 
 # Left: the host island, then the workspaces of the focused monitor (no island).
 [[group]]
@@ -55,26 +55,28 @@ modules = [
   { type = "workspaces", count = 5, pad = 5, gap = 0 },
 ]
 
-# Center: what is playing (the island disappears when nothing is).
-# padding 10, not the 8 the other islands use: the reference gives its music string
-# `margin: 10` while the host and the right-hand list use 8.
+# Center: active track, or a rotating 4-word English coding/motivation quote when idle.
+# Keeps the previous track on screen briefly between songs (hold_secs) with no placeholder
+# text, and spins the drum when switching tracks or transitioning between idle and music.
 [[group]]
 position = "center"
 island = true
 padding = 10
 modules = [
-  { type = "music", max = 60 },
+  { type = "music", max = 60, hold_secs = 6, idle_rotate_secs = 300 },
 ]
 
 # Right: one island with everything that reads a value.
+# `net` shows the current IPv4 next to NET (updating automatically on VPN/interface changes).
 [[group]]
 position = "right"
 island = true
 spacing = 28
 modules = [
-  { type = "net", label = "NET" },
+  { type = "net", label = "NET", show_ip = true },
+  { type = "cpu", label = "CPU" },
+  { type = "ram", label = "RAM" },
   { type = "volume", label = "VOL" },
-  { type = "notifications", label = "MSG" },
   { type = "clock", format = "%a %d %b %y" },
   { type = "clock", format = "%-I:%M %p" },
 ]

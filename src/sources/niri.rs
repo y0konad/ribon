@@ -1,7 +1,12 @@
 //! Workspaces and the focused monitor, read straight from niri's IPC socket.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 use std::time::Duration;
 
 use calloop::channel::SyncSender;
@@ -9,6 +14,105 @@ use serde_json::Value;
 
 use crate::model::{Workspace, WsState};
 use crate::sources::{Event, thread};
+
+static STREAM_LIVE: AtomicBool = AtomicBool::new(false);
+static FOCUSED_YT_TAB: Mutex<Option<String>> = Mutex::new(None);
+
+#[derive(Clone, Debug)]
+struct WindowInfo {
+    app_id: String,
+    title: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WindowTracker {
+    windows: HashMap<i64, WindowInfo>,
+    focused_id: Option<i64>,
+}
+
+impl WindowTracker {
+    fn apply(&mut self, event: &Value) -> bool {
+        let Some((key, body)) = event.as_object().and_then(|o| o.iter().next()) else {
+            return false;
+        };
+        match key.as_str() {
+            "WindowsChanged" => {
+                self.windows.clear();
+                self.focused_id = None;
+                if let Some(list) = body.get("windows").and_then(Value::as_array) {
+                    for w in list {
+                        self.upsert(w);
+                    }
+                }
+                true
+            }
+            "WindowOpenedOrChanged" => {
+                if let Some(w) = body.get("window") {
+                    self.upsert(w);
+                    return true;
+                }
+                false
+            }
+            "WindowClosed" => {
+                if let Some(id) = body.get("id").and_then(Value::as_i64) {
+                    self.windows.remove(&id);
+                    if self.focused_id == Some(id) {
+                        self.focused_id = None;
+                    }
+                    return true;
+                }
+                false
+            }
+            "WindowFocusChanged" => {
+                self.focused_id = body.get("id").and_then(Value::as_i64);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn upsert(&mut self, w: &Value) {
+        let Some(id) = w.get("id").and_then(Value::as_i64) else {
+            return;
+        };
+        let app_id = w
+            .get("app_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let title = w
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if w.get("is_focused").and_then(Value::as_bool) == Some(true) {
+            self.focused_id = Some(id);
+        } else if self.focused_id == Some(id)
+            && w.get("is_focused").and_then(Value::as_bool) == Some(false)
+        {
+            self.focused_id = None;
+        }
+        self.windows.insert(id, WindowInfo { app_id, title });
+    }
+
+    fn focused_youtube_tab(&self) -> Option<String> {
+        let id = self.focused_id?;
+        let win = self.windows.get(&id)?;
+        if win.app_id != "helium" {
+            return None;
+        }
+        crate::model::youtube_tab(&win.title).map(str::to_string)
+    }
+}
+
+fn set_focused_youtube_tab(next: Option<String>) {
+    let mut guard = FOCUSED_YT_TAB.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard != next {
+        *guard = next;
+        drop(guard);
+        crate::sources::media::wake();
+    }
+}
 
 /// One workspace, as the event stream describes it.
 #[derive(Clone, Debug)]
@@ -123,10 +227,13 @@ pub fn count_from(config: &crate::config::Config) -> u32 {
 }
 
 /// Follow niri's event stream, reconnecting forever.
-pub fn spawn(count: u32, tx: SyncSender<Event>) {
+///
+/// `counts` is read on every event rather than captured: the config can be reloaded while
+/// this thread is running, and the strip is drawn again on the next workspace event.
+pub fn spawn(counts: Arc<AtomicU32>, tx: SyncSender<Event>) {
     thread("niri-ipc", move || {
         loop {
-            if let Err(e) = follow(&tx, count) {
+            if let Err(e) = follow(&tx, &counts) {
                 log::debug!("niri IPC ended: {e:#}");
             }
             std::thread::sleep(Duration::from_secs(2));
@@ -134,42 +241,51 @@ pub fn spawn(count: u32, tx: SyncSender<Event>) {
     });
 }
 
-/// The YouTube tab title of a Helium window, asked of niri with a one-shot request.
+/// The YouTube tab title of the currently focused Helium window.
 ///
-/// Used by the media source to beat an advert's MPRIS title. Silent on any failure: no
-/// niri, no windows or no YouTube tab all simply mean there is nothing to prefer.
+/// Uses the live niri event stream cache when available (zero extra sockets) and falls
+/// back to a one-shot IPC query if the workspaces source is disabled. Only a genuinely
+/// focused Helium window counts: an unfocused background window never overrides what is
+/// playing in another window or player.
 pub fn youtube_tab_title() -> Option<String> {
+    if STREAM_LIVE.load(Ordering::Acquire) {
+        return FOCUSED_YT_TAB
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+    }
+    query_focused_youtube_tab()
+}
+
+fn query_focused_youtube_tab() -> Option<String> {
     let path = std::env::var("NIRI_SOCKET").ok()?;
     let stream = UnixStream::connect(path).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let mut writer = stream.try_clone().ok()?;
-    writer.write_all(b"{\"Action\":\"Windows\"}\n").ok()?;
+    // niri's socket takes the request enum, whose unit variants are bare strings. The
+    // `{"Action": ...}` shape is the `niri msg` CLI's, and the socket answers it with
+    // `{"Err":"error parsing request"}` - verified against the live compositor.
+    writer.write_all(b"\"Windows\"\n").ok()?;
     writer.flush().ok()?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let value: Value = serde_json::from_str(line.trim()).ok()?;
     let windows = value.get("Ok")?.get("Windows")?.as_array()?;
-    let mut fallback = None;
     for window in windows {
+        if window.get("is_focused").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
         if window.get("app_id").and_then(Value::as_str) != Some("helium") {
-            continue;
+            return None;
         }
-        let Some(title) = window.get("title").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(page) = crate::model::youtube_tab(title) else {
-            continue;
-        };
-        if window.get("is_focused").and_then(Value::as_bool) == Some(true) {
-            return Some(page.to_string());
-        }
-        fallback = fallback.or_else(|| Some(page.to_string()));
+        let title = window.get("title").and_then(Value::as_str)?;
+        return crate::model::youtube_tab(title).map(str::to_string);
     }
-    fallback
+    None
 }
 
-fn follow(tx: &SyncSender<Event>, count: u32) -> anyhow::Result<()> {
+fn follow(tx: &SyncSender<Event>, counts: &AtomicU32) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let path = std::env::var("NIRI_SOCKET")
         .context("NIRI_SOCKET is not set; is this a niri session?")?;
@@ -195,24 +311,33 @@ fn follow(tx: &SyncSender<Event>, count: u32) -> anyhow::Result<()> {
         .get_ref()
         .set_read_timeout(None)?;
     let mut state = State::default();
+    let mut windows = WindowTracker::default();
     let mut last = Vec::new();
     let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            anyhow::bail!("niri closed the event stream");
-        }
-        let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if state.apply(&event) {
-            let view = state.view(count);
-            if view != last {
-                last = view.clone();
-                let _ = tx.send(Event::Workspaces(view));
+    STREAM_LIVE.store(true, Ordering::Release);
+    let res = (|| -> anyhow::Result<()> {
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                anyhow::bail!("niri closed the event stream");
+            }
+            let Ok(event) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if windows.apply(&event) {
+                set_focused_youtube_tab(windows.focused_youtube_tab());
+            }
+            if state.apply(&event) {
+                let view = state.view(counts.load(Ordering::Relaxed));
+                if view != last {
+                    last = view.clone();
+                    let _ = tx.send(Event::Workspaces(view));
+                }
             }
         }
-    }
+    })();
+    STREAM_LIVE.store(false, Ordering::Release);
+    res
 }
 
 #[cfg(test)]
@@ -268,5 +393,27 @@ mod tests {
         let view = state.view(5);
         assert_eq!(view[0].state, WsState::Empty);
         assert_eq!(view[2].state, WsState::Active);
+    }
+
+    #[test]
+    fn only_a_focused_helium_youtube_window_reports_a_tab() {
+        let mut tracker = WindowTracker::default();
+        tracker.apply(&event(
+            r#"{"WindowsChanged":{"windows":[
+                {"id":1,"app_id":"helium","title":"(12) Old Video - YouTube - Helium","is_focused":false},
+                {"id":2,"app_id":"phantty","title":"terminal","is_focused":true}]}}"#,
+        ));
+        // Unfocused Helium window must NOT override what is playing elsewhere.
+        assert_eq!(tracker.focused_youtube_tab(), None);
+
+        // Focusing Helium switches to its YouTube title.
+        tracker.apply(&event(r#"{"WindowFocusChanged":{"id":1}}"#));
+        assert_eq!(tracker.focused_youtube_tab().as_deref(), Some("Old Video"));
+
+        // Navigating to a new video updates immediately.
+        tracker.apply(&event(
+            r#"{"WindowOpenedOrChanged":{"window":{"id":1,"app_id":"helium","title":"New Video - YouTube - Helium","is_focused":true}}}"#,
+        ));
+        assert_eq!(tracker.focused_youtube_tab().as_deref(), Some("New Video"));
     }
 }

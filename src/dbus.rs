@@ -829,15 +829,27 @@ fn split_type(signature: &str) -> Result<(&str, &str)> {
     bail!("a signature that never finishes: {signature:?}")
 }
 
+/// How deep a value may nest before the parser refuses it.
+///
+/// A wire signature of `vvvv...` or `((((...))))` recurses once per level, and enough
+/// levels run the stack out - which aborts the whole bar rather than failing one message.
+/// Nothing the bus sends a bar nests deeper than a handful.
+const MAX_VALUE_DEPTH: u32 = 64;
+
 /// Reads the marshalled form, one value at a time, following a signature.
 struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
+    depth: u32,
 }
 
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Reader<'a> {
-        Reader { bytes, position: 0 }
+        Reader {
+            bytes,
+            position: 0,
+            depth: 0,
+        }
     }
 
     fn align(&mut self, to: usize) {
@@ -885,6 +897,17 @@ impl<'a> Reader<'a> {
 
     /// One value of the type this signature describes.
     fn value(&mut self, signature: &str) -> Result<Value> {
+        self.depth += 1;
+        if self.depth > MAX_VALUE_DEPTH {
+            bail!("a value nested deeper than {MAX_VALUE_DEPTH} levels");
+        }
+        let value = self.value_at(signature);
+        self.depth -= 1;
+        value
+    }
+
+    /// One value, already inside the nesting guard of `value`.
+    fn value_at(&mut self, signature: &str) -> Result<Value> {
         let mut characters = signature.chars();
         let kind = characters.next().context("an empty type")?;
         let inner = characters.as_str();
@@ -939,6 +962,7 @@ impl<'a> Reader<'a> {
                 let mut values = Vec::new();
                 let mut entries = Vec::new();
                 while self.position < end {
+                    let start = self.position;
                     match dictionary {
                         true => {
                             self.align(8);
@@ -949,6 +973,12 @@ impl<'a> Reader<'a> {
                             entries.push((key, value));
                         }
                         false => values.push(self.value(element)?),
+                    }
+                    // The element type comes from the wire: `a()` describes an element that
+                    // marshals to no bytes at all, so this loop would never reach `end` and
+                    // would grow the vector until the bar died.
+                    if self.position == start {
+                        bail!("an array element that takes no bytes");
                     }
                 }
                 match dictionary {
@@ -1076,6 +1106,29 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_array_of_a_zero_byte_element_is_refused() {
+        // `a()` is an array whose element type is a struct with no fields: reading an
+        // element consumes nothing, so the fill loop would never move and would grow its
+        // vector until the process died. The signature is wire-controlled.
+        let mut bytes = vec![0u8; 16];
+        bytes[..4].copy_from_slice(&8u32.to_le_bytes());
+        let mut reader = Reader::new(&bytes);
+        let error = reader.value("a()").unwrap_err().to_string();
+        assert!(error.contains("no bytes"), "{error}");
+    }
+
+    #[test]
+    fn a_value_nested_too_deeply_is_refused_instead_of_running_out_of_stack() {
+        // 5000 nested structs: one parser frame each. Ungated, this recurses until the
+        // stack is gone and the whole bar aborts; the guard refuses it at the 65th level.
+        let signature = format!("{}y{}", "(".repeat(5_000), ")".repeat(5_000));
+        let bytes = vec![0u8; 16];
+        let mut reader = Reader::new(&bytes);
+        let error = reader.value(&signature).unwrap_err().to_string();
+        assert!(error.contains("nested"), "{error}");
+    }
 
     #[test]
     fn a_bus_address_names_its_socket() {

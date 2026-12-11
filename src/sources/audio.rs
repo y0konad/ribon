@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use calloop::channel::SyncSender;
@@ -24,6 +25,48 @@ use pw::spa::utils::dict::DictRef;
 
 use crate::model::Volume;
 use crate::sources::{Event, thread};
+
+/// Whether the PipeWire audio thread is connected and tracking browser output streams.
+static BROWSER_AUDIO_READY: AtomicBool = AtomicBool::new(false);
+/// Whether any browser `Stream/Output/Audio` node is currently in PipeWire `Running` state.
+static BROWSER_AUDIO_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Reports whether a browser is currently producing live audio in PipeWire.
+///
+/// Returns `None` if PipeWire is not connected (fail-open), `Some(true)` when at least
+/// one browser audio output stream is running, or `Some(false)` when browsers are silent
+/// (e.g. muted YouTube hover previews on the home feed).
+pub fn browser_audio_running() -> Option<bool> {
+    if !BROWSER_AUDIO_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(BROWSER_AUDIO_RUNNING.load(Ordering::Acquire))
+}
+
+fn is_browser_stream(props: &DictRef) -> bool {
+    if props.get("media.class") != Some("Stream/Output/Audio") {
+        return false;
+    }
+    for key in ["application.name", "application.process.binary", "node.name"] {
+        if let Some(val) = props.get(key) {
+            let lower = val.to_ascii_lowercase();
+            if lower.contains("helium")
+                || lower.contains("chromium")
+                || lower.contains("chrome")
+                || lower.contains("firefox")
+                || lower.contains("brave")
+                || lower.contains("vivaldi")
+                || lower.contains("zen")
+                || lower.contains("opera")
+                || lower.contains("edge")
+                || lower.contains("librewolf")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// How long to wait before giving PipeWire another try.
 const RETRY: Duration = Duration::from_secs(2);
@@ -37,11 +80,13 @@ pub fn spawn(tx: SyncSender<Event>) {
         loop {
             if let Err(e) = run(&tx) {
                 log::debug!("audio: {e:#}");
+                // PipeWire being away is not the volume being zero: report nothing, so the
+                // bar shows no volume instead of a number this thread made up.
+                if tx.send(Event::Volume(None)).is_err() {
+                    break;
+                }
             }
             std::thread::sleep(RETRY);
-            if tx.send(Event::Volume(Volume { percent: 0, muted: false })).is_err() {
-                break;
-            }
         }
     });
 }
@@ -69,28 +114,40 @@ struct State {
     /// The node name the "default" metadata names, if it has said yet.
     default: Option<String>,
     by_id: HashMap<u32, Sink>,
-    /// The reading last sent, so an event that changes nothing does not redraw the bar.
-    sent: Option<(u32, bool)>,
+    /// Active browser audio playback streams (`node_id -> is_running`), used to filter
+    /// out muted hover-previews in YouTube/social feeds.
+    browser_streams: HashMap<u32, bool>,
+    /// The last reading sent, `Some(None)` meaning "there is no output to report".
+    ///
+    /// The outer `None` is "nothing has been sent yet": without it, an output that
+    /// disappears before the first reading would be indistinguishable from one that was
+    /// never reported.
+    sent: Option<Option<(u32, bool)>>,
     tx: SyncSender<Event>,
     /// How the loop is stopped when nobody is listening any more.
     stop: pw::main_loop::MainLoopWeak,
 }
 
 impl State {
+    fn sync_browser_audio(&self) {
+        let running = self.browser_streams.values().any(|&r| r);
+        let prev = BROWSER_AUDIO_RUNNING.swap(running, Ordering::AcqRel);
+        if prev != running {
+            crate::sources::media::wake();
+        }
+    }
     /// Work out the default output's reading and send it if it moved.
     fn publish(&mut self) {
-        let Some(levels) = self.levels() else {
-            return;
-        };
-        let reading = (percent_of(levels.amplitude), levels.muted);
+        let reading = self
+            .levels()
+            .map(|levels| (percent_of(levels.amplitude), levels.muted));
         if self.sent == Some(reading) {
             return;
         }
         self.sent = Some(reading);
-        let volume = Volume {
-            percent: reading.0,
-            muted: reading.1,
-        };
+        // No output is not zero volume: reporting `None` lets the bar draw nothing rather
+        // than leave the last sink's percentage there for the rest of the session.
+        let volume = reading.map(|(percent, muted)| Volume { percent, muted });
         if self.tx.send(Event::Volume(volume)).is_err() {
             // There is nobody left to report to, so there is nothing to keep listening to.
             if let Some(main_loop) = self.stop.upgrade() {
@@ -151,11 +208,14 @@ fn run(tx: &SyncSender<Event>) -> anyhow::Result<()> {
     let state = Rc::new(RefCell::new(State {
         default: None,
         by_id: HashMap::new(),
+        browser_streams: HashMap::new(),
         sent: None,
         tx: tx.clone(),
         stop: main_loop.downgrade(),
     }));
     let proxies: Bound = Rc::new(RefCell::new(HashMap::new()));
+    BROWSER_AUDIO_RUNNING.store(false, Ordering::Release);
+    BROWSER_AUDIO_READY.store(true, Ordering::Release);
 
     let registry_weak = registry.downgrade();
     let on_global = {
@@ -166,7 +226,10 @@ fn run(tx: &SyncSender<Event>) -> anyhow::Result<()> {
                 return;
             };
             match global.type_ {
-                pw::types::ObjectType::Node => bind_sink(&registry, global, &state, &proxies),
+                pw::types::ObjectType::Node => {
+                    bind_sink(&registry, global, &state, &proxies);
+                    bind_browser_stream(&registry, global, &state, &proxies);
+                }
                 pw::types::ObjectType::Metadata => bind_metadata(&registry, global, &state, &proxies),
                 _ => {}
             }
@@ -181,6 +244,9 @@ fn run(tx: &SyncSender<Event>) -> anyhow::Result<()> {
             if state.by_id.remove(&id).is_some() {
                 state.publish();
             }
+            if state.browser_streams.remove(&id).is_some() {
+                state.sync_browser_audio();
+            }
         }
     };
     let _listener = registry
@@ -190,7 +256,45 @@ fn run(tx: &SyncSender<Event>) -> anyhow::Result<()> {
         .register();
 
     main_loop.run();
+    BROWSER_AUDIO_READY.store(false, Ordering::Release);
+    BROWSER_AUDIO_RUNNING.store(false, Ordering::Release);
     Ok(())
+}
+
+/// Follow a browser's `Stream/Output/Audio` node state so muted hover previews are ignored.
+fn bind_browser_stream(
+    registry: &pw::registry::RegistryRc,
+    global: &pw::registry::GlobalObject<&DictRef>,
+    state: &Rc<RefCell<State>>,
+    proxies: &Bound,
+) {
+    let Some(props) = global.props else {
+        return;
+    };
+    if !is_browser_stream(props) {
+        return;
+    }
+    let Ok(node) = registry.bind::<pw::node::Node, _>(global) else {
+        return;
+    };
+    let id = global.id;
+    let listener = {
+        let state = state.clone();
+        node.add_listener_local()
+            .info(move |info| {
+                let running = matches!(info.state(), pw::node::NodeState::Running);
+                let mut state = state.borrow_mut();
+                let changed = state.browser_streams.insert(id, running) != Some(running);
+                if changed {
+                    state.sync_browser_audio();
+                }
+            })
+            .register()
+    };
+    state.borrow_mut().browser_streams.insert(id, false);
+    proxies
+        .borrow_mut()
+        .insert(id, vec![Box::new(Kept(node)), Box::new(listener)]);
 }
 
 /// Follow an output's volume, if this node is one.

@@ -29,9 +29,15 @@ use wayland_client::{
 use crate::config::Config;
 use crate::drum::{self, Params};
 use crate::layout;
-use crate::model::Model;
+use crate::model::{Model, Music};
 use crate::render;
 use crate::text::TextRenderer;
+
+/// How long a bar waits for its frame callback before painting anyway.
+///
+/// The compositor normally answers in a frame or two. A callback that never arrives is a
+/// bar that never repaints again, so the wait is bounded.
+const FRAME_STALL: Duration = Duration::from_secs(2);
 
 /// One output's bar.
 pub struct Bar {
@@ -42,8 +48,17 @@ pub struct Bar {
     pub width: u32,
     pub height: u32,
     pub scale: i32,
+    /// The pixel format this bar's shm pool has already produced buffers in.
+    ///
+    /// A pool hands out buffers in whatever format the call names, so a pool that has
+    /// already been used for one byte order and is then asked for another leaves a single
+    /// surface mixing two of them - the state that left the bar frozen on its first frame.
+    /// `draw` replaces the pool instead of reusing it.
+    pub format: wl_shm::Format,
     pub configured: bool,
     pub frame_pending: bool,
+    /// When the frame callback still owed to this bar was asked for.
+    frame_sent: Option<Instant>,
     /// Something changed since this bar was last painted.
     ///
     /// Per bar rather than one flag for all of them: with two monitors, one bar is always
@@ -58,6 +73,151 @@ struct Drum {
     started: Instant,
 }
 
+/// Pure outcome of a center-island state transition (music change, hold expiry, or clock tick).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CenterOutcome {
+    dirty: bool,
+    spin_to: Option<String>,
+}
+
+/// Manages track-transition hold and drum triggers for the center island without Wayland state.
+#[derive(Debug, Default)]
+struct CenterController {
+    /// Keeps the last track visible briefly when MPRIS drops between songs so the bar
+    /// never flashes an idle quote or placeholder text mid-transition.
+    hold_until: Option<Instant>,
+}
+
+impl CenterController {
+    fn hold_secs(config: &Config) -> u64 {
+        config
+            .groups
+            .iter()
+            .flat_map(|g| &g.modules)
+            .find(|m| m.kind == crate::config::ModuleKind::Music)
+            .and_then(|m| m.hold_secs)
+            .unwrap_or(6)
+    }
+
+    fn apply_music(
+        &mut self,
+        config: &Config,
+        model: &mut Model,
+        incoming: Option<Music>,
+        now: Instant,
+    ) -> CenterOutcome {
+        let prev_text = layout::center_text(config, model);
+        match incoming {
+            Some(music) => {
+                self.hold_until = None;
+                let changed = model.music.as_ref() != Some(&music);
+                model.music = Some(music);
+                let next_text = layout::center_text(config, model);
+                // Pausing/resuming the same song keeps the same text -> no drum spin.
+                // Starting music from an idle quote, or changing to a new song -> drum spins.
+                let spin_to = if prev_text != next_text {
+                    next_text
+                } else {
+                    None
+                };
+                CenterOutcome {
+                    dirty: changed || spin_to.is_some(),
+                    spin_to,
+                }
+            }
+            None => {
+                if model.music.is_none() {
+                    return CenterOutcome::default();
+                }
+                let hold = Self::hold_secs(config);
+                if hold == 0 {
+                    self.hold_until = None;
+                    model.music = None;
+                    let next_text = layout::center_text(config, model);
+                    let spin_to = if prev_text != next_text {
+                        next_text
+                    } else {
+                        None
+                    };
+                    CenterOutcome {
+                        dirty: true,
+                        spin_to,
+                    }
+                } else {
+                    // Keep the previous track displayed silently while waiting for the next track.
+                    // Do not extend an already-armed hold if redundant `None` signals arrive.
+                    if self.hold_until.is_none() {
+                        self.hold_until = Some(now + Duration::from_secs(hold));
+                    }
+                    CenterOutcome::default()
+                }
+            }
+        }
+    }
+
+    fn on_hold_tick(
+        &mut self,
+        config: &Config,
+        model: &mut Model,
+        now: Instant,
+    ) -> (Option<Duration>, CenterOutcome) {
+        let Some(until) = self.hold_until else {
+            return (None, CenterOutcome::default());
+        };
+        if now < until {
+            return (
+                Some(until.saturating_duration_since(now)),
+                CenterOutcome::default(),
+            );
+        }
+        self.hold_until = None;
+        if model.music.is_some() {
+            let prev_text = layout::center_text(config, model);
+            model.music = None;
+            let next_text = layout::center_text(config, model);
+            let spin_to = if prev_text != next_text {
+                next_text
+            } else {
+                None
+            };
+            return (
+                None,
+                CenterOutcome {
+                    dirty: true,
+                    spin_to,
+                },
+            );
+        }
+        (None, CenterOutcome::default())
+    }
+
+    fn apply_clock(&mut self, config: &Config, model: &mut Model, now_secs: i64) -> CenterOutcome {
+        if model.now == now_secs {
+            return CenterOutcome::default();
+        }
+        let prev_idle = if model.music.is_none() {
+            layout::center_text(config, model)
+        } else {
+            None
+        };
+        model.now = now_secs;
+        let spin_to = if model.music.is_none() {
+            let next_idle = layout::center_text(config, model);
+            if prev_idle != next_idle {
+                next_idle
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CenterOutcome {
+            dirty: true,
+            spin_to,
+        }
+    }
+}
+
 pub struct App {
     pub registry: RegistryState,
     pub outputs: OutputState,
@@ -66,14 +226,17 @@ pub struct App {
     pub layer_shell: LayerShell,
     pub shm: Shm,
     pub format: wl_shm::Format,
+    /// Whether the chosen format has been said out loud in the log yet.
+    pub format_announced: bool,
     pub text: TextRenderer,
     pub config: Config,
     pub model: Model,
     pub bars: Vec<Bar>,
-    pub exit: bool,
     pub dirty: bool,
     drum: Option<Drum>,
     drum_timer_active: bool,
+    center: CenterController,
+    music_hold_timer_active: bool,
 }
 
 impl App {
@@ -102,21 +265,44 @@ impl App {
             layer_shell,
             shm,
             format: wl_shm::Format::Argb8888,
+            format_announced: false,
             text,
             config,
             model,
             bars: Vec::new(),
-            exit: false,
             dirty: true,
             drum: None,
             drum_timer_active: false,
+            center: CenterController::default(),
+            music_hold_timer_active: false,
         })
     }
 
     /// The cheapest pixel format the compositor offers that matches tiny-skia's bytes.
+    ///
+    /// Called before every paint on purpose: the shm formats arrive with the registry, and
+    /// the first `configure` can arrive before that and paint. Choosing late left the first
+    /// frames in the platform's default ARGB order and the rest in ABGR, and niri stopped
+    /// presenting the surface at that point - a bar that never updates again.
     pub fn choose_pixel_format(&mut self) {
-        if self.shm.formats().contains(&wl_shm::Format::Abgr8888) {
-            self.format = wl_shm::Format::Abgr8888;
+        if self.shm.formats().is_empty() {
+            // The registry has not listed the formats yet; the default stands.
+            return;
+        }
+        let picked = pick_format(self.shm.formats());
+        if picked != self.format {
+            self.format = picked;
+            self.format_announced = false;
+        }
+        if !self.format_announced {
+            self.format_announced = true;
+            log::info!("drawing in {picked:?}");
+            if picked != wl_shm::Format::Abgr8888 {
+                log::warn!(
+                    "this compositor offers no Abgr8888, so the bar draws in the default \
+                     byte order: red and blue will be swapped"
+                );
+            }
         }
     }
 
@@ -131,6 +317,13 @@ impl App {
             let name = info.name.clone();
             if let Some(bar) = self.bars.iter_mut().find(|bar| bar.output == output) {
                 bar.name = name;
+                // A monitor moved to another scale is the same bar with a different buffer:
+                // the next paint multiplies by the new scale, so it stops being stretched.
+                let scale = info.scale_factor.max(1);
+                if bar.scale != scale {
+                    bar.scale = scale;
+                    bar.needs_draw = true;
+                }
                 continue;
             }
             let show = allowed.is_empty()
@@ -165,8 +358,9 @@ impl App {
         logical: Option<(i32, i32)>,
         scale: i32,
     ) -> Result<Bar> {
-        let height = self.config.bar.height as u32;
-        let top_margin = self.config.bar.top_margin as i32;
+        let height = (self.config.bar.height.max(1.0)) as u32;
+        let top_margin = self.config.bar.top_margin.max(0.0) as i32;
+        let scale = scale.max(1);
         let surface = self.compositor.create_surface(qh);
         let layer = self.layer_shell.create_layer_surface(
             qh,
@@ -185,7 +379,8 @@ impl App {
         layer.set_size(0, height);
         layer.commit();
         let guess = logical.map(|(w, _)| w.max(1)).unwrap_or(1920) as u32;
-        let pool = SlotPool::new((guess * height * 4) as usize, &self.shm)
+        let physical = (guess * scale as u32, height * scale as u32);
+        let pool = SlotPool::new((physical.0 as usize) * (physical.1 as usize) * 4, &self.shm)
             .context("creating the shm pool")?;
         Ok(Bar {
             output: output.clone(),
@@ -194,16 +389,18 @@ impl App {
             pool,
             width: guess,
             height,
-            scale: scale.max(1),
+            scale,
+            format: self.format,
             configured: false,
             frame_pending: false,
+            frame_sent: None,
             needs_draw: true,
         })
     }
 
     /// The text the center island should show right now (the drum's frame while it runs).
     fn music_display(&self) -> Option<String> {
-        let base = layout::music_text(&self.model, self.music_max())?;
+        let base = layout::center_text(&self.config, &self.model)?;
         match &self.drum {
             Some(drum) => {
                 let params = self.drum_params();
@@ -224,15 +421,53 @@ impl App {
         }
     }
 
-    /// Longest the music title may be before it is truncated.
-    pub fn music_max(&self) -> usize {
-        self.config
-            .groups
-            .iter()
-            .flat_map(|g| &g.modules)
-            .find(|m| m.kind == crate::config::ModuleKind::Music)
-            .and_then(|m| m.max)
-            .unwrap_or(60)
+    fn apply_center_outcome(&mut self, outcome: CenterOutcome) {
+        if let Some(text) = outcome.spin_to {
+            self.start_drum(text);
+        }
+        if outcome.dirty {
+            self.changed();
+        }
+    }
+
+    /// Apply a new MPRIS reading with seamless track-transition hold and drum spin.
+    pub fn apply_music(&mut self, incoming: Option<Music>) {
+        let outcome =
+            self.center
+                .apply_music(&self.config, &mut self.model, incoming, Instant::now());
+        self.apply_center_outcome(outcome);
+    }
+
+    /// Claim a one-shot hold timer if a track-transition hold is pending and no timer is running.
+    pub fn take_music_hold_delay(&mut self) -> Option<Duration> {
+        if self.music_hold_timer_active {
+            return None;
+        }
+        let until = self.center.hold_until?;
+        self.music_hold_timer_active = true;
+        Some(until.saturating_duration_since(Instant::now()))
+    }
+
+    /// Fires when the track-transition hold timer wakes.
+    pub fn on_music_hold_tick(&mut self) -> Option<Duration> {
+        let (next_delay, outcome) =
+            self.center
+                .on_hold_tick(&self.config, &mut self.model, Instant::now());
+        if next_delay.is_none() {
+            self.music_hold_timer_active = false;
+        }
+        self.apply_center_outcome(outcome);
+        next_delay
+    }
+
+    pub fn music_hold_stopped(&mut self) {
+        self.music_hold_timer_active = false;
+    }
+
+    /// Update clock timestamp and rotate the idle quote with the drum when idle.
+    pub fn apply_clock(&mut self, now: i64) {
+        let outcome = self.center.apply_clock(&self.config, &mut self.model, now);
+        self.apply_center_outcome(outcome);
     }
 
     /// A drum timer that could not be started leaves the effect off rather than stuck.
@@ -261,12 +496,19 @@ impl App {
         }
         self.config = config;
         let height = self.config.bar.height.max(1.0) as u32;
+        let top_margin = self.config.bar.top_margin.max(0.0) as i32;
         for bar in &mut self.bars {
+            // The offset and the exclusive zone belong to the config as much as the height
+            // does: a reload that changes them has to re-apply them, or the bar keeps the
+            // old geometry until the next restart.
+            bar.surface.set_margin(top_margin, 0, 0, 0);
+            bar.surface
+                .set_exclusive_zone(height as i32 + top_margin);
             if bar.height != height {
                 bar.height = height;
                 bar.surface.set_size(0, height);
-                bar.surface.commit();
             }
+            bar.surface.commit();
         }
         self.dirty = true;
     }
@@ -313,9 +555,14 @@ impl App {
 
     /// Paint every bar that needs it.
     pub fn draw_if_needed(&mut self, qh: &QueueHandle<App>) {
+        // The shm formats arrive with the registry, which is after the first configure on
+        // some compositors: choosing the pixel format once in `main` left the first frames
+        // in the platform's default ARGB order while later ones were ABGR, so the same bar
+        // mixed two byte orders. This is a four-element check.
+        self.choose_pixel_format();
         // The drum redraws the bar it animates, and a change redraws every bar.
         if self.dirty || self.drum_running() {
-                self.dirty = false;
+            self.dirty = false;
             for bar in &mut self.bars {
                 bar.needs_draw = true;
             }
@@ -339,28 +586,59 @@ impl App {
             config,
             model,
             format,
+            shm,
             ..
         } = self;
         let bar = &mut bars[i];
-        if !bar.configured || bar.frame_pending {
-            // Still waiting for the compositor; the paint happens when its callback
-            // arrives, and `needs_draw` stays set until then.
+        if !bar.configured {
             return Ok(());
         }
-        let frame = layout::build(config, model, text, bar.width as f32, display.as_deref());
-        let width = bar.width;
-        let height = bar.height;
+        if bar.frame_pending {
+            // A frame callback that never comes would silence this bar for the rest of the
+            // session, which is how a status bar hides a bug from its own log. Painting
+            // anyway costs one wasted frame: the compositor keeps the newest buffer.
+            let waited = bar.frame_sent.map(|sent| sent.elapsed()).unwrap_or_default();
+            if waited < FRAME_STALL {
+                return Ok(());
+            }
+            log::debug!("bar {i}: no frame callback for {waited:?}; painting anyway");
+            bar.frame_pending = false;
+        }
+        let scale = bar.scale.max(1);
+        // The compositor configured the surface in logical pixels; the buffer holds physical
+        // ones, so the frame is built at the scale and the surface is told what it is.
+        let width = bar.width * scale as u32;
+        let height = bar.height * scale as u32;
+        let frame = layout::build(
+            config,
+            model,
+            text,
+            width as f32,
+            display.as_deref(),
+            scale as f32,
+        );
         let stride = width as i32 * 4;
+        if bar.format != *format {
+            // The compositor's answer changed after this bar had already drawn. Buffers in
+            // two byte orders on one surface is what froze the bar once, so the pool is
+            // replaced rather than added to.
+            let bytes = (width as usize) * (height as usize) * 4;
+            bar.pool = SlotPool::new(bytes, shm)
+                .context("rebuilding the shm pool for a new pixel format")?;
+            bar.format = *format;
+            log::info!("bar {i} redrawn in {:?}", *format);
+        }
         let (buffer, canvas) = bar
             .pool
             .create_buffer(width as i32, height as i32, stride, *format)
             .context("creating an shm buffer")?;
         render::paint(canvas, stride as usize, width, height, &frame, text)?;
         let surface = bar.surface.wl_surface();
-        surface.set_buffer_scale(bar.scale);
+        surface.set_buffer_scale(scale);
         surface.damage_buffer(0, 0, width as i32, height as i32);
         surface.frame(qh, FrameCallbackData(surface.clone()));
         bar.frame_pending = true;
+        bar.frame_sent = Some(Instant::now());
         bar.needs_draw = false;
         buffer.attach_to(surface).context("attaching the buffer")?;
         bar.surface.commit();
@@ -403,6 +681,7 @@ impl CompositorHandler for App {
         for bar in &mut self.bars {
             if bar.surface.wl_surface() == surface {
                 bar.frame_pending = false;
+                bar.frame_sent = None;
             }
         }
         self.draw_if_needed(qh);
@@ -462,14 +741,30 @@ impl OutputHandler for App {
 }
 
 impl LayerShellHandler for App {
-    fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
-        if self
+    fn closed(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        let Some(closing) = self
             .bars
             .iter()
-            .any(|bar| bar.surface.wl_surface() == layer.wl_surface())
-        {
-            log::info!("a bar surface was closed by the compositor");
+            .find(|bar| bar.surface.wl_surface() == layer.wl_surface())
+        else {
+            return;
+        };
+        let output = closing.output.clone();
+        // A closed surface can never be painted again. Keeping it in `bars` left the
+        // monitor with a bar that silently stopped updating; dropping it and rebuilding it
+        // on the same output is what keeps the screen honest.
+        self.bars
+            .retain(|bar| bar.surface.wl_surface() != layer.wl_surface());
+        // The close is usually the output going away - niri closes the layer surfaces of
+        // an output it is about to remove - and creating a surface on an output that is
+        // gone is a protocol error. Rebuild only when the output is still listed.
+        if self.outputs.outputs().any(|candidate| candidate == output) {
+            log::info!("a bar surface was closed; rebuilding it");
+            self.sync_outputs(qh);
+        } else {
+            log::info!("a bar surface was closed with its output");
         }
+        self.dirty = true;
     }
 
     fn configure(
@@ -556,6 +851,17 @@ impl ProvidesRegistryState for App {
 delegate_registry!(App);
 smithay_client_toolkit::delegate_dispatch2!(App);
 
+/// The pixel format to draw in: tiny-skia writes R, G, B, A in memory, which is what
+/// the compositors call `Abgr8888`. Anything else needs a channel swap this renderer does
+/// not do, so the default order is the fallback and the log warns about it.
+fn pick_format(available: &[wl_shm::Format]) -> wl_shm::Format {
+    if available.contains(&wl_shm::Format::Abgr8888) {
+        wl_shm::Format::Abgr8888
+    } else {
+        wl_shm::Format::Argb8888
+    }
+}
+
 /// The login name, for `{user}`.
 pub fn whoami() -> String {
     std::env::var("USER")
@@ -576,4 +882,132 @@ pub fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(title: &str, playing: bool) -> Music {
+        Music {
+            title: title.to_string(),
+            playing,
+        }
+    }
+
+    #[test]
+    fn the_pixel_format_is_the_one_tiny_skia_writes_when_it_is_offered() {
+        assert_eq!(
+            pick_format(&[wl_shm::Format::Argb8888, wl_shm::Format::Abgr8888]),
+            wl_shm::Format::Abgr8888
+        );
+        assert_eq!(pick_format(&[wl_shm::Format::Abgr8888]), wl_shm::Format::Abgr8888);
+        // A compositor with neither leaves the default order, which the bar warns about.
+        assert_eq!(
+            pick_format(&[wl_shm::Format::Xrgb8888]),
+            wl_shm::Format::Argb8888
+        );
+        assert_eq!(pick_format(&[]), wl_shm::Format::Argb8888);
+    }
+
+    #[test]
+    fn switching_songs_holds_the_previous_track_and_spins_directly_to_the_next() {
+        let config = Config::parse(crate::config::DEFAULT_TOML).unwrap();
+        let mut model = Model::default();
+        let mut center = CenterController::default();
+        let t0 = Instant::now();
+
+        // Idle -> Song A spins the drum to Song A.
+        let out = center.apply_music(&config, &mut model, Some(song("Song A", true)), t0);
+        assert_eq!(out.spin_to.as_deref(), Some("Song A"));
+        assert!(out.dirty);
+
+        // Pausing the same song updates state (dim colour) without spinning the drum.
+        let out = center.apply_music(&config, &mut model, Some(song("Song A", false)), t0);
+        assert_eq!(out.spin_to, None);
+        assert!(out.dirty);
+
+        // Brief MPRIS drop between songs keeps Song A on screen with zero intermediate text.
+        let out = center.apply_music(
+            &config,
+            &mut model,
+            None,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(out, CenterOutcome::default());
+        assert_eq!(layout::center_text(&config, &model).as_deref(), Some("Song A"));
+        let armed_until = center.hold_until.expect("hold timer armed");
+
+        // A second redundant None does not extend the hold deadline.
+        let _ = center.apply_music(
+            &config,
+            &mut model,
+            None,
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(center.hold_until, Some(armed_until));
+
+        // Song B arrives before hold expires -> cancels hold and spins directly into Song B.
+        let out = center.apply_music(
+            &config,
+            &mut model,
+            Some(song("Song B", true)),
+            t0 + Duration::from_secs(4),
+        );
+        assert_eq!(center.hold_until, None);
+        assert_eq!(out.spin_to.as_deref(), Some("Song B"));
+        assert_eq!(layout::center_text(&config, &model).as_deref(), Some("Song B"));
+    }
+
+    #[test]
+    fn hold_expiry_transitions_from_stopped_music_to_a_four_word_idle_quote_with_drum() {
+        let config = Config::parse(crate::config::DEFAULT_TOML).unwrap();
+        let mut model = Model::default();
+        let mut center = CenterController::default();
+        let t0 = Instant::now();
+
+        let _ = center.apply_music(&config, &mut model, Some(song("Track One", true)), t0);
+        let _ = center.apply_music(&config, &mut model, None, t0);
+
+        // Before 6s: still holding Track One.
+        let (delay, out) = center.on_hold_tick(&config, &mut model, t0 + Duration::from_secs(2));
+        assert!(delay.is_some());
+        assert_eq!(out, CenterOutcome::default());
+        assert_eq!(
+            layout::center_text(&config, &model).as_deref(),
+            Some("Track One")
+        );
+
+        // At 6s: clears music and spins into a 4-word English coding quote.
+        let (delay, out) = center.on_hold_tick(&config, &mut model, t0 + Duration::from_secs(6));
+        assert!(delay.is_none());
+        assert!(out.dirty);
+        let quote = out.spin_to.expect("drum spins into idle quote");
+        assert_eq!(quote.split_whitespace().count(), 4);
+        assert_eq!(layout::center_text(&config, &model).as_deref(), Some(quote.as_str()));
+    }
+
+    #[test]
+    fn clock_ticks_rotate_idle_quote_with_drum_only_when_idle() {
+        let config = Config::parse(crate::config::DEFAULT_TOML).unwrap();
+        let mut model = Model::default();
+        let mut center = CenterController::default();
+
+        // While idle, advancing across a 300s boundary spins to the next quote.
+        let out = center.apply_clock(&config, &mut model, 300);
+        assert!(out.dirty);
+        assert!(out.spin_to.is_some());
+        assert_eq!(out.spin_to.as_deref().unwrap().split_whitespace().count(), 4);
+
+        // Within the same 300s window: dirty for the clock, no drum spin.
+        let out = center.apply_clock(&config, &mut model, 360);
+        assert!(out.dirty);
+        assert_eq!(out.spin_to, None);
+
+        // While music is playing, crossing a 300s boundary never triggers a quote spin.
+        let _ = center.apply_music(&config, &mut model, Some(song("Playing Now", true)), Instant::now());
+        let out = center.apply_clock(&config, &mut model, 600);
+        assert!(out.dirty);
+        assert_eq!(out.spin_to, None);
+    }
 }

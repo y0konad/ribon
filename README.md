@@ -22,6 +22,8 @@ another program.
 | Link state | `/sys/class/net` |
 | Notification count | mako's own D-Bus interface |
 | Tray item count | `org.kde.StatusNotifierWatcher`, if one is running |
+| CPU load | `/proc/stat` |
+| Used RAM | `/proc/meminfo` |
 | The clock | the system clock |
 
 No `playerctl`, no `wpctl`, no `nmcli`, no `niri msg`, no scripts on a timer. The bar is
@@ -111,6 +113,25 @@ Three things happen to what the centre island shows:
 cargo test        # the pure parts: formatting, truncation, the anti-ad rule, the frames
 cargo clippy
 ```
+
+### Checking that a build actually draws
+
+A screenshot is not proof. A bar can sit on its first frame for a whole session while its
+log says it painted hundreds of times, so take **two** captures a few seconds apart and
+compare the bar's strip - on a quiet desktop the CPU reading still moves every two seconds:
+
+```sh
+grim -o eDP-1 /tmp/a.png
+sleep 6
+grim -o eDP-1 /tmp/b.png
+magick compare -metric AE /tmp/a.png /tmp/b.png null:
+```
+
+`0 (0)` for two captures that far apart means the compositor is not presenting the bar's new
+frames, whatever the log says. `RUST_LOG=ribon=debug` names the pixel format the bar
+negotiated (`drawing in Abgr8888`) and logs each paint; a bar drawing in `Argb8888` has its
+red and blue swapped, because that is the only format the compositor offered, not a problem
+with the theme.
 
 The reference this bar is measured against lives in `reference/`: a capture of the bar it
 reproduces, the Yambar config it came from, and the scripts that config ran.

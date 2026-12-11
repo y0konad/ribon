@@ -23,10 +23,25 @@ pub struct Music {
     pub playing: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetState {
+    pub up: bool,
+    pub ip: Option<String>,
+    pub vpn: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Volume {
     pub percent: u32,
     pub muted: bool,
+}
+
+/// CPU load and used RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sys {
+    pub cpu: u32,
+    /// Used RAM in tenths of a GiB.
+    pub ram_tenths_gib: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,11 +51,12 @@ pub struct Model {
     /// Workspaces of the focused monitor, in order.
     pub workspaces: Vec<Workspace>,
     pub music: Option<Music>,
-    /// `None` while the link state is not known.
-    pub net_up: Option<bool>,
+    /// `None` while the network state is not yet known.
+    pub net: Option<NetState>,
     pub volume: Option<Volume>,
     pub notifications: Option<u32>,
     pub tray: Option<u32>,
+    pub sys: Option<Sys>,
     /// Unix seconds of the last clock reading.
     pub now: i64,
 }
@@ -52,12 +68,43 @@ impl Default for Model {
             host: String::new(),
             workspaces: Vec::new(),
             music: None,
-            net_up: None,
+            net: None,
             volume: None,
             notifications: None,
             tray: None,
+            sys: None,
             now: 0,
         }
+    }
+}
+
+/// Default English coding & motivation quotes shown when no music is playing.
+/// Every quote has the exact same word count (4 words) so the center island keeps
+/// a steady visual rhythm.
+pub const DEFAULT_IDLE_QUOTES: &[&str] = &[
+    "SHIP CLEAN CODE DAILY",
+    "BUILD FAST STAY SHARP",
+    "THINK DEEP WRITE SIMPLE",
+    "KEEP PUSHING BREAK LIMITS",
+    "SOLVE HARD THINGS FIRST",
+    "MAKE EVERY LINE COUNT",
+    "STAY CURIOUS KEEP BUILDING",
+    "DEBUG WITH CALM FOCUS",
+    "MASTER CRAFT EVERY DAY",
+    "TRUST PROCESS OWN RESULTS",
+    "WRITE LESS SOLVE MORE",
+    "CODE HARD STAY HUMBLE",
+];
+
+/// Pick the active idle quote for the current clock timestamp.
+/// Returns `None` only when the user explicitly configured an empty list (`idle_quotes = []`).
+pub fn select_idle_quote(custom: Option<&[String]>, now: i64, rotate_secs: u64) -> Option<String> {
+    let step = rotate_secs.max(1);
+    let slot = (now.max(0) as u64) / step;
+    match custom {
+        Some([]) => None,
+        Some(list) => Some(list[(slot as usize) % list.len()].clone()),
+        None => Some(DEFAULT_IDLE_QUOTES[(slot as usize) % DEFAULT_IDLE_QUOTES.len()].to_string()),
     }
 }
 
@@ -90,16 +137,26 @@ pub fn youtube_tab(window_title: &str) -> Option<&str> {
 /// YouTube tab whose title differs from the MPRIS title, the tab title wins — that is
 /// what stops an advert's title from being shown. Otherwise it is `title - artist`, or
 /// just the title when there is no artist.
+/// One line, with control characters turned into spaces.
+///
+/// A title is drawn as a single run of text: a newline in one would put the rest of it
+/// below the bar, where nothing shows. The title comes from another program.
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 pub fn resolve_title(mpris_title: &str, artist: &str, playing: bool, tab: Option<&str>) -> String {
     if playing
         && let Some(page) = tab
         && page != mpris_title
     {
-        return page.to_string();
+        return one_line(page);
     }
     let title = mpris_title.trim();
     let artist = artist.trim();
-    if title.is_empty() && artist.is_empty() {
+    let composed = if title.is_empty() && artist.is_empty() {
         String::new()
     } else if artist.is_empty() {
         title.to_string()
@@ -107,7 +164,8 @@ pub fn resolve_title(mpris_title: &str, artist: &str, playing: bool, tab: Option
         artist.to_string()
     } else {
         format!("{title} - {artist}")
-    }
+    };
+    one_line(&composed)
 }
 
 /// Truncate to `max` characters, adding an ellipsis when something was dropped.
@@ -176,6 +234,18 @@ mod tests {
     }
 
     #[test]
+    fn a_title_with_a_newline_is_drawn_on_one_line() {
+        // Titles come from other programs: a newline would draw the rest of the text below
+        // the bar, outside anything the surface shows.
+        assert_eq!(resolve_title("Song\nArtist", "", false, None), "Song Artist");
+        assert_eq!(resolve_title("A\tB", "", false, None), "A B");
+        assert_eq!(
+            resolve_title("Song", "Art\rist", false, None),
+            "Song - Art ist"
+        );
+    }
+
+    #[test]
     fn no_artist_means_just_the_title() {
         assert_eq!(resolve_title("Song", "", false, None), "Song");
     }
@@ -186,5 +256,27 @@ mod tests {
         assert_eq!(truncate("abcdef", 4), "abc…");
         assert_eq!(truncate("abcdef", 60), "abcdef");
         assert_eq!(truncate("あいうえお", 3), "あい…");
+    }
+
+    #[test]
+    fn all_default_idle_quotes_have_exact_same_word_count() {
+        assert!(!DEFAULT_IDLE_QUOTES.is_empty());
+        let expected = DEFAULT_IDLE_QUOTES[0].split_whitespace().count();
+        assert_eq!(expected, 4);
+        for quote in DEFAULT_IDLE_QUOTES {
+            assert_eq!(
+                quote.split_whitespace().count(),
+                expected,
+                "quote {quote:?} must have {expected} words"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_quote_rotates_and_respects_empty_override() {
+        let q0 = select_idle_quote(None, 0, 300).unwrap();
+        let q1 = select_idle_quote(None, 300, 300).unwrap();
+        assert_ne!(q0, q1);
+        assert_eq!(select_idle_quote(Some(&[]), 0, 300), None);
     }
 }

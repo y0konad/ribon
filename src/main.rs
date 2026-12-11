@@ -106,7 +106,8 @@ fn main() -> Result<()> {
     let handle = event_loop.handle();
 
     let (tx, rx) = calloop::channel::sync_channel(64);
-    sources::spawn(&app.config, tx);
+    crate::sources::install(tx);
+    crate::sources::spawn(&app.config);
     handle
         .insert_source(rx, |event, _, app: &mut App| {
             if let calloop::channel::Event::Msg(event) = event {
@@ -129,10 +130,17 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("inserting the Wayland source: {e}"))?;
 
     let drum_handle = handle.clone();
-    while !app.exit {
+    let hold_handle = handle.clone();
+    loop {
         event_loop
             .dispatch(None, &mut app)
             .context("dispatching events")?;
+        if let Some(delay) = app.take_music_hold_delay()
+            && let Err(e) = schedule_music_hold(&hold_handle, delay)
+        {
+            log::error!("{e}");
+            app.music_hold_stopped();
+        }
         if app.needs_drum_timer() {
             let frame_ms = app.config.drum.frame_ms;
             if let Err(e) = schedule_drum(&drum_handle, frame_ms) {
@@ -142,6 +150,19 @@ fn main() -> Result<()> {
         }
         app.draw_if_needed(&qh);
     }
+}
+
+/// Start the one-shot timer that holds the previous track visible briefly during song changes.
+fn schedule_music_hold(handle: &LoopHandle<'static, App>, delay: Duration) -> Result<()> {
+    handle
+        .insert_source(
+            calloop::timer::Timer::from_duration(delay),
+            |_, _, app: &mut App| match app.on_music_hold_tick() {
+                Some(next) => calloop::timer::TimeoutAction::ToInstant(Instant::now() + next),
+                None => calloop::timer::TimeoutAction::Drop,
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("inserting the music hold timer: {e}"))?;
     Ok(())
 }
 
@@ -170,6 +191,7 @@ fn event_name(event: &Event) -> &'static str {
         Event::Music(_) => "music",
         Event::Notifications(_) => "notifications",
         Event::Tray(_) => "tray",
+        Event::Sys(_) => "sys",
         Event::ConfigChanged => "config",
     }
 }
@@ -185,42 +207,29 @@ fn apply(app: &mut App, event: Event) {
                 app.changed();
             }
         }
-        Event::Net(up) => {
-            if app.model.net_up != up {
-                app.model.net_up = up;
+        Event::Net(net) => {
+            if app.model.net != net {
+                app.model.net = net;
                 log::debug!("{name} changed");
                 app.changed();
             }
         }
         Event::Clock(now) => {
             if app.model.now != now {
-                app.model.now = now;
                 log::debug!("{name} changed");
-                app.changed();
+                app.apply_clock(now);
             }
         }
         Event::Volume(v) => {
-            if app.model.volume != Some(v) {
-                app.model.volume = Some(v);
+            if app.model.volume != v {
+                app.model.volume = v;
                 log::debug!("{name} changed");
                 app.changed();
             }
         }
         Event::Music(music) => {
-            let before = app.model.music.as_ref().map(|m| m.title.clone());
-            let after = music.as_ref().map(|m| m.title.clone());
-            // Pausing or resuming does not start the drum; a new title does.
-            if before != after
-                && let Some(title) = &after
-            {
-                let text = model::truncate(title, app.music_max());
-                app.start_drum(text);
-            }
-            if app.model.music != music {
-                app.model.music = music;
-                log::debug!("{name} changed");
-                app.changed();
-            }
+            log::debug!("{name} changed");
+            app.apply_music(music);
         }
         Event::Notifications(n) => {
             if app.model.notifications != Some(n) {
@@ -232,6 +241,14 @@ fn apply(app: &mut App, event: Event) {
         Event::Tray(n) => {
             if app.model.tray != Some(n) {
                 app.model.tray = Some(n);
+                log::debug!("{name} changed");
+                app.changed();
+            }
+        }
+        Event::Sys(s) => {
+            if app.model.sys != Some(s) {
+                app.model.sys = Some(s);
+                log::debug!("{name} changed");
                 app.changed();
             }
         }
@@ -240,6 +257,9 @@ fn apply(app: &mut App, event: Event) {
                 let path = app.config.path.clone();
                 app.set_config(config);
                 app.config.path = path;
+                // A module the new config adds has no thread yet; this starts it and leaves
+                // the ones already running alone.
+                crate::sources::spawn(&app.config);
                 log::info!("config reloaded");
             }
             Err(e) => log::error!("keeping the last good config: {e:#}"),

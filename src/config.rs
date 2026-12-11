@@ -51,6 +51,10 @@ pub enum ModuleKind {
     Clock,
     /// How many tray items are registered.
     Tray,
+    /// CPU load.
+    Cpu,
+    /// Used RAM.
+    Ram,
 }
 
 /// One module inside a group.
@@ -80,6 +84,19 @@ pub struct ModuleCfg {
     /// Force the text uppercase (defaults to what the module needs).
     #[serde(default)]
     pub uppercase: Option<bool>,
+    /// Show the active IPv4 address next to `NET` (defaults to `true`).
+    #[serde(default)]
+    pub show_ip: Option<bool>,
+    /// Custom English coding/motivation quotes shown in `music` when idle.
+    /// Omit to use the built-in 4-word quotes; set `[]` to hide the island when idle.
+    #[serde(default)]
+    pub idle_quotes: Option<Vec<String>>,
+    /// Seconds before rotating to the next idle quote (defaults to 300).
+    #[serde(default)]
+    pub idle_rotate_secs: Option<u64>,
+    /// Seconds to keep the last track visible when playback drops briefly between songs (defaults to 6).
+    #[serde(default)]
+    pub hold_secs: Option<u64>,
 }
 
 impl ModuleCfg {
@@ -193,7 +210,7 @@ impl Default for Drum {
             frame_ms: 35,
             start_frame: 5,
             step: 1,
-            max_chars: 40,
+            max_chars: 0,
         }
     }
 }
@@ -280,9 +297,7 @@ impl Config {
     /// Parse a config, resolving colours and validating positions.
     pub fn parse(text: &str) -> Result<Config> {
         let raw: RawConfig = toml::from_str(text).context("parsing the config")?;
-        if raw.bar.height <= 0.0 {
-            bail!("[bar] height must be positive");
-        }
+        validate(&raw)?;
         let theme = ThemeColors {
             text: Color::parse(&raw.theme.text).context("[theme] text")?,
             strong: Color::parse(&raw.theme.strong).context("[theme] strong")?,
@@ -319,6 +334,88 @@ impl Config {
             path: None,
         })
     }
+}
+
+/// Check the numbers that a config can get wrong in a way that draws nothing, spins a
+/// thread for the rest of the session, or panics the renderer.
+///
+/// Every message names the table and key it came from, because `--check-config` is where
+/// a person sees it and the config is the only thing they can edit.
+fn validate(raw: &RawConfig) -> Result<()> {
+    let bar = &raw.bar;
+    // `nan` passes a `<= 0.0` test and lands in the surface as a zero height.
+    if !bar.height.is_finite() || bar.height <= 0.0 {
+        bail!(
+            "[bar] height must be a positive number of pixels, but it is {}",
+            bar.height
+        );
+    }
+    for (key, value) in [
+        ("top_margin", bar.top_margin),
+        ("side_margin", bar.side_margin),
+        ("gap", bar.gap),
+    ] {
+        if !value.is_finite() || value < 0.0 {
+            bail!("[bar] {key} must be at or above zero, but it is {value}");
+        }
+    }
+    // A zero or negative font size is a division by zero in the letter tracking and a
+    // zero-pixel line box everywhere else.
+    for (key, value) in [
+        ("font_size", bar.font_size),
+        ("fallback_size", bar.fallback_size),
+    ] {
+        if !value.is_finite() || value <= 0.0 {
+            bail!("[bar] {key} must be a positive number, but it is {value}");
+        }
+    }
+    if !bar.tracking.is_finite() {
+        bail!("[bar] tracking must be a real number, but it is {}", bar.tracking);
+    }
+
+    let drum = &raw.drum;
+    if drum.frame_ms == 0 {
+        bail!("[drum] frame_ms must be at least 1, or the animation would never settle");
+    }
+    if drum.step == 0 {
+        bail!("[drum] step must be at least 1, or no letter would ever turn");
+    }
+    // The stop frame of the last letter is `start_frame + n * step`, so a large step is a
+    // bar that repaints every frame for minutes after the track changed.
+    if drum.start_frame.saturating_add(drum.step.saturating_mul(64)) > 6_000 {
+        bail!(
+            "[drum] start_frame ({}) and step ({}) would spin for minutes; keep \
+             start_frame + 64 * step at 6000 frames or less",
+            drum.start_frame,
+            drum.step
+        );
+    }
+
+    for (i, group) in raw.group.iter().enumerate() {
+        for (key, value) in [("padding", group.padding), ("spacing", group.spacing)] {
+            if !value.is_finite() || value < 0.0 {
+                bail!("group {i}: {key} must be at or above zero, but it is {value}");
+            }
+        }
+        for (j, module) in group.modules.iter().enumerate() {
+            let at = format!("group {i}, module {j} ({:?})", module.kind);
+            for (key, value) in [("gap", module.gap), ("pad", module.pad)] {
+                if let Some(value) = value
+                    && (!value.is_finite() || value < 0.0)
+                {
+                    bail!("{at}: {key} must be at or above zero, but it is {value}");
+                }
+            }
+            // Every digit is a shaped string, a measured width and a drawn glyph: a count
+            // in the billions is a bar that never finishes its first frame.
+            if let Some(count) = module.count
+                && count > 64
+            {
+                bail!("{at}: count is {count}; at most 64 workspace digits are drawn");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `$XDG_CONFIG_HOME/ribon/config.toml`, or `~/.config/ribon/config.toml`.
@@ -372,8 +469,9 @@ mod tests {
             right,
             [
                 ModuleKind::Net,
+                ModuleKind::Cpu,
+                ModuleKind::Ram,
                 ModuleKind::Volume,
-                ModuleKind::Notifications,
                 ModuleKind::Clock,
                 ModuleKind::Clock
             ]
@@ -393,11 +491,33 @@ mod tests {
     }
 
     #[test]
+    fn geometry_that_would_draw_nothing_is_rejected() {
+        // `nan` passes a `<= 0.0` test and reaches the surface as a zero height.
+        assert!(Config::parse(&DEFAULT_TOML.replace("height = 24", "height = nan")).is_err());
+        assert!(Config::parse(&DEFAULT_TOML.replace("height = 24", "height = 0.0")).is_err());
+        // A zero font size is a division by zero in the tracking and a 0 px line box.
+        assert!(Config::parse(&DEFAULT_TOML.replace("font_size = 14", "font_size = 0.0")).is_err());
+        assert!(Config::parse(&DEFAULT_TOML.replace("top_margin = 8", "top_margin = -1.0")).is_err());
+    }
+
+    #[test]
+    fn a_drum_that_would_never_settle_is_rejected() {
+        assert!(Config::parse(&DEFAULT_TOML.replace("frame_ms = 35", "frame_ms = 0")).is_err());
+        assert!(Config::parse(&DEFAULT_TOML.replace("step = 1", "step = 0")).is_err());
+        assert!(Config::parse(&DEFAULT_TOML.replace("step = 1", "step = 1000")).is_err());
+    }
+
+    #[test]
+    fn an_absurd_workspace_count_is_rejected() {
+        assert!(Config::parse(&DEFAULT_TOML.replace("count = 5", "count = 4000000000")).is_err());
+    }
+
+    #[test]
     fn the_drum_defaults_match_the_brief() {
         let config = Config::parse(DEFAULT_TOML).unwrap();
         assert_eq!(config.drum.frame_ms, 35);
         assert_eq!(config.drum.start_frame, 5);
         assert_eq!(config.drum.step, 1);
-        assert_eq!(config.drum.max_chars, 40);
+        assert_eq!(config.drum.max_chars, 0);
     }
 }

@@ -6,30 +6,105 @@ pub mod media;
 pub mod network;
 pub mod niri;
 pub mod notify;
+pub mod sysinfo;
 pub mod tray;
 
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 use std::time::Duration;
 
 use calloop::channel::SyncSender;
 
 use crate::config::{Config, ModuleKind};
-use crate::model::{Music, Volume, Workspace};
+use crate::model::{Music, NetState, Sys, Volume, Workspace};
 
 /// Everything a source can report.
 #[derive(Debug)]
 pub enum Event {
     Workspaces(Vec<Workspace>),
-    Net(Option<bool>),
+    Net(Option<NetState>),
     Clock(i64),
-    Volume(Volume),
+    /// `None` when there is no output sink to read: the bar then shows no volume rather
+    /// than a percentage from a sink that has gone.
+    Volume(Option<Volume>),
     Music(Option<Music>),
     Notifications(u32),
     Tray(u32),
+    Sys(Sys),
     ConfigChanged,
 }
 
-/// Start every source the config actually reads from.
-pub fn spawn(config: &Config, tx: SyncSender<Event>) {
+/// The knobs a reload can turn without restarting a thread.
+#[derive(Clone, Default)]
+pub struct Knobs {
+    /// How many workspace digits the config draws.
+    pub workspaces: Arc<AtomicU32>,
+    /// Whether any clock format shows seconds, which is what sets its wake-up rate.
+    pub clock_seconds: Arc<AtomicBool>,
+}
+
+/// What has already been started, so a reload starts only what is new.
+#[derive(Default)]
+struct Started {
+    niri: bool,
+    network: bool,
+    clock: bool,
+    audio: bool,
+    media: bool,
+    notify: bool,
+    sysinfo: bool,
+    tray: bool,
+    watching: bool,
+}
+
+/// The one supervisor: where the readings go, what is running, and the knobs a running
+/// thread reads instead of the config it was started with.
+struct Supervisor {
+    tx: Option<SyncSender<Event>>,
+    started: Started,
+    knobs: Knobs,
+}
+
+static SUPERVISOR: Mutex<Option<Supervisor>> = Mutex::new(None);
+
+/// Hand the bar's channel to the supervisor. Called once, before the first `spawn`.
+pub fn install(tx: SyncSender<Event>) {
+    let mut guard = SUPERVISOR.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(supervisor) => supervisor.tx = Some(tx),
+        None => {
+            *guard = Some(Supervisor {
+                tx: Some(tx),
+                started: Started::default(),
+                knobs: Knobs::default(),
+            })
+        }
+    }
+}
+
+/// Start every source the config reads from.
+///
+/// Called at startup and again after every reload. A source that is already running is only
+/// given the new knobs - never started twice, which would double its readings - and a module
+/// the reload added starts here. A module the reload removed keeps its thread and its
+/// readings keep arriving, which costs a repaint until the next restart: stopping one would
+/// need a shutdown signal into every source.
+pub fn spawn(config: &Config) {
+    let mut guard = SUPERVISOR.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(supervisor) = guard.as_mut() else {
+        log::error!("a source was asked for before the channel was installed");
+        return;
+    };
+    let Some(tx) = supervisor.tx.clone() else {
+        return;
+    };
+    let Supervisor {
+        started, knobs, ..
+    } = supervisor;
+    let mut starting: Vec<&'static str> = Vec::new();
+
     let kinds: Vec<ModuleKind> = config
         .groups
         .iter()
@@ -39,9 +114,18 @@ pub fn spawn(config: &Config, tx: SyncSender<Event>) {
     let wants = |kind: ModuleKind| kinds.contains(&kind);
 
     if wants(ModuleKind::Workspaces) {
-        niri::spawn(niri::count_from(config), tx.clone());
+        knobs
+            .workspaces
+            .store(niri::count_from(config), Ordering::Relaxed);
+        if !started.niri {
+            started.niri = true;
+            starting.push("workspaces");
+            niri::spawn(knobs.workspaces.clone(), tx.clone());
+        }
     }
-    if wants(ModuleKind::Net) {
+    if wants(ModuleKind::Net) && !started.network {
+        started.network = true;
+        starting.push("net");
         network::spawn(tx.clone());
     }
     if wants(ModuleKind::Clock) {
@@ -52,21 +136,48 @@ pub fn spawn(config: &Config, tx: SyncSender<Event>) {
             .filter(|m| m.kind == ModuleKind::Clock)
             .map(|m| m.format.clone().unwrap_or_else(|| "%H:%M".to_string()))
             .collect();
-        clock::spawn(formats, tx.clone());
+        knobs
+            .clock_seconds
+            .store(clock::wants_seconds(&formats), Ordering::Relaxed);
+        if !started.clock {
+            started.clock = true;
+            starting.push("clock");
+            clock::spawn(knobs.clock_seconds.clone(), tx.clone());
+        }
     }
-    if wants(ModuleKind::Volume) {
+    if wants(ModuleKind::Volume) && !started.audio {
+        started.audio = true;
+        starting.push("volume");
         audio::spawn(tx.clone());
     }
-    if wants(ModuleKind::Music) {
+    if wants(ModuleKind::Music) && !started.media {
+        started.media = true;
+        starting.push("music");
         media::spawn(tx.clone());
     }
-    if wants(ModuleKind::Notifications) {
+    if wants(ModuleKind::Notifications) && !started.notify {
+        started.notify = true;
+        starting.push("notifications");
         notify::spawn(tx.clone());
     }
-    if wants(ModuleKind::Tray) {
+    if (wants(ModuleKind::Cpu) || wants(ModuleKind::Ram)) && !started.sysinfo {
+        started.sysinfo = true;
+        starting.push("sysinfo");
+        sysinfo::spawn(tx.clone());
+    }
+    if wants(ModuleKind::Tray) && !started.tray {
+        started.tray = true;
+        starting.push("tray");
         tray::spawn(tx.clone());
     }
-    watch_config(config, tx);
+    if !started.watching {
+        started.watching = true;
+        starting.push("config-watch");
+        watch_config(config, tx);
+    }
+    if !starting.is_empty() {
+        log::debug!("started the {} sources", starting.join(", "));
+    }
 }
 
 /// Run `body` on a named thread. A panic there is logged and the thread is gone; every

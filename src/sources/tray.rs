@@ -123,7 +123,12 @@ fn run(tx: &SyncSender<Event>) -> anyhow::Result<()> {
                         changed = true;
                     }
                 }
-                Err(_) => break,
+                // A read that fails means the connection is over. Swallowing it left the
+                // loop polling a socket `poll` reports ready for ever: 100 % CPU and no
+                // reconnect.
+                Err(e) => {
+                    return Err(anyhow::anyhow!("reading a message from the session bus: {e:#}"));
+                }
             }
             if !bus.has_message() {
                 break;

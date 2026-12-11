@@ -152,8 +152,22 @@ impl TextRenderer {
         }
     }
 
-    pub fn line_height(&self) -> f32 {
-        (self.size * 1.3).ceil()
+    /// The line box for a size, which is the bar's own unless the compositor asked for a
+    /// scaled buffer.
+    pub fn line_height_for(&self, size: f32) -> f32 {
+        (size * 1.3).ceil()
+    }
+
+    /// The fallback size that goes with a requested size.
+    ///
+    /// The CJK face is one pixel smaller than the Latin one at the bar's own size; at any
+    /// other size it has to keep that proportion, or a 2x bar draws its CJK runs at 1x.
+    fn fallback_for(&self, size: f32) -> f32 {
+        if self.size > 0.0 && size.is_finite() {
+            self.fallback_size * (size / self.size)
+        } else {
+            self.fallback_size
+        }
     }
 
     fn key(text: &str, size: f32) -> Key {
@@ -200,12 +214,14 @@ impl TextRenderer {
     /// Width of `text` in logical pixels, summing the CJK and Latin runs.
     pub fn measure(&mut self, text: &str, size: f32) -> f32 {
         let mut total = 0.0;
-        for (chunk, piece_size) in chunks(text, size, self.fallback_size) {
+        let fallback = self.fallback_for(size);
+        for (chunk, piece_size) in chunks(text, size, fallback) {
             if chunk.is_empty() {
                 continue;
             }
             self.ensure(chunk, piece_size);
-            total += self.cache[&Self::key(chunk, piece_size)].width;
+            let some = self.cache.get(&Self::key(chunk, piece_size));
+            total += some.map_or(0.0, |shaped| shaped.width);
         }
         total
     }
@@ -229,7 +245,8 @@ impl TextRenderer {
         color: Color,
     ) {
         let mut pen = x;
-        for (chunk, piece_size) in chunks(text, size, self.fallback_size) {
+        let fallback = self.fallback_for(size);
+        for (chunk, piece_size) in chunks(text, size, fallback) {
             if chunk.is_empty() {
                 continue;
             }
@@ -242,7 +259,9 @@ impl TextRenderer {
                 ..
             } = self;
             let key = Self::key(chunk, piece_size);
-            let Shaped { buffer, width: advance } = &cache[&key];
+            let Some(Shaped { buffer, width: advance }) = cache.get(&key) else {
+                continue;
+            };
             let advance = *advance as i32;
             for run in buffer.layout_runs() {
                 for glyph in run.glyphs.iter() {
